@@ -17,11 +17,19 @@
 
 ### Android
 
+**[直接下载 Android APK](https://github.com/RenardYu/mobile-agent/releases/download/v0.1.0-preview.8/mobile-agent-0.1.0-8-android-debug.apk)** · [预发布页](https://github.com/RenardYu/mobile-agent/releases/tag/v0.1.0-preview.8) · [SHA-256 校验文件](https://github.com/RenardYu/mobile-agent/releases/download/v0.1.0-preview.8/SHA256SUMS)
+
+在手机上下载并打开上面的 APK，即可试装构建 8。它是本地构建的调试版，首次进入「工作」即可离线试用。请选择受信任的设备，避免输入敏感内容。
+
+<details>
+<summary>也可以从 GitHub Actions 下载某次提交的构建</summary>
+
 1. 登录 GitHub，打开 [Mobile Agent 构建记录](https://github.com/RenardYu/mobile-agent/actions/workflows/ci.yml)，选择 `main` 上 **android** 任务成功的一次运行。
 2. 在运行摘要底部的 **Artifacts** 下载 `android-debug`，解压后打开 **`app-debug.apk`**。同目录的 `SHA256SUMS` 可用于校验。另一个包 `android-development` 供开发和自动化测试使用。
-3. 首次打开选「工作」，无需账号或密钥即可试用。设备需支持 `arm64-v8a` 或 `x86_64`。
 
-这是调试签名的 APK。不同构建环境或不同次 CI 运行的签名可能不同，导致无法覆盖安装。卸载会丢失本机记录，更新前请先分享留存重要内容。若构建产物已过期，可[自行构建](#默认用-docker-构建)。参见 [GitHub 构建产物下载说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。
+</details>
+
+支持搭载 Android 8.0 及以上版本的 `arm64-v8a` 和 `x86_64` 设备。不同构建环境或不同次 CI 运行的签名可能不同，导致无法覆盖安装。卸载会丢失本机记录，更新前请先分享留存重要内容。若构建产物已过期，可[自行构建](#默认用-docker-构建)。参见 [GitHub 构建产物下载说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。
 
 ### iPhone
 

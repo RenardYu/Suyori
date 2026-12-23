@@ -17,11 +17,19 @@ Chat on your phone and turn a goal into a checklist you can review, edit, and sa
 
 ### Android
 
+**[Download the Android APK](https://github.com/RenardYu/mobile-agent/releases/download/v0.1.0-preview.8/mobile-agent-0.1.0-8-android-debug.apk)** · [Preview release](https://github.com/RenardYu/mobile-agent/releases/tag/v0.1.0-preview.8) · [SHA-256 checksums](https://github.com/RenardYu/mobile-agent/releases/download/v0.1.0-preview.8/SHA256SUMS)
+
+Download and open the APK on your phone to try build 8. This is a locally built debug APK. Open Work (工作) to try it offline. Use a trusted device and avoid entering sensitive information.
+
+<details>
+<summary>Download a build for a specific commit from GitHub Actions</summary>
+
 1. Sign in to GitHub and open [Mobile Agent workflow runs](https://github.com/RenardYu/mobile-agent/actions/workflows/ci.yml). Pick a run on `main` where the **android** job succeeded.
 2. Under **Artifacts** at the bottom of the run summary, download `android-debug`. Extract the archive and open **`app-debug.apk`**. The archive includes `SHA256SUMS` for verification. The separate `android-development` artifact contains the test APK and app bundle.
-3. Open the Work tab (工作) to try the app without an account or key. Your device must support `arm64-v8a` or `x86_64`.
 
-The APK uses a debug signature. Different build environments or CI runs may use different keys, which can prevent an in-place update. Uninstalling removes local history. Share important content to a safe location first. If the artifact has expired, [build it locally](#build-with-docker). See [GitHub's artifact download guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+</details>
+
+The APK supports Android 8.0+ on `arm64-v8a` and `x86_64`. Different build environments or CI runs may use different keys, which can prevent an in-place update. Uninstalling removes local history. Share important content to a safe location first. If the artifact has expired, [build it locally](#build-with-docker). See [GitHub's artifact download guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
 
 ### iPhone
 
