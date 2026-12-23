@@ -1,0 +1,172 @@
+use crate::{messages, provider::Failure};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+// 仅保留文本或一次函数调用的增量，不保存模型推理或原始网络帧。
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    seq: u32,
+    name: String,
+    arguments: String,
+    ended: bool,
+}
+
+impl State {
+    fn consume(&mut self, api: &str, data: &str, chat: bool) -> Result<Option<Value>, ()> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        if data == "[DONE]" {
+            if api != "chat" || !self.ended {
+                return Err(());
+            }
+            if chat {
+                return Ok(Some(
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":self.arguments}}]}),
+                ));
+            }
+            return Ok(Some(
+                json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+                    "type":"function","function":{"name": self.name,"arguments":self.arguments}
+                }]}}]}),
+            ));
+        }
+        let event: Value = serde_json::from_str(data).map_err(|_| ())?;
+        if !event["error"].is_null() {
+            return Err(());
+        }
+        if api == "responses" {
+            match event["type"].as_str().ok_or(())? {
+                "response.completed" => return Ok(Some(event["response"].clone())),
+                "error" | "response.failed" | "response.incomplete" | "response.refusal.delta" => {
+                    return Err(())
+                }
+                "response.function_call_arguments.delta" if chat => return Err(()),
+                "response.output_text.delta" if chat => {
+                    self.arguments.push_str(event["delta"].as_str().ok_or(())?);
+                }
+                "response.function_call_arguments.delta" => {
+                    self.arguments.push_str(event["delta"].as_str().ok_or(())?);
+                }
+                _ => {}
+            }
+        } else {
+            let choices = event["choices"].as_array().ok_or(())?;
+            if choices.is_empty() {
+                return Ok(None);
+            }
+            if choices.len() != 1 || self.ended {
+                return Err(());
+            }
+            let choice = &choices[0];
+            let delta = &choice["delta"];
+            if !delta["refusal"].is_null() {
+                return Err(());
+            }
+            if chat {
+                if !delta["tool_calls"].is_null() || !delta["function_call"].is_null() {
+                    return Err(());
+                }
+                if let Some(text) = delta["content"].as_str() {
+                    self.arguments.push_str(text);
+                }
+            } else if !delta["tool_calls"].is_null() {
+                let calls = delta["tool_calls"].as_array().ok_or(())?;
+                if calls.len() > 1 {
+                    return Err(());
+                }
+                if let Some(call) = calls.first() {
+                    if call["index"] != 0 || (!call["type"].is_null() && call["type"] != "function")
+                    {
+                        return Err(());
+                    }
+                    let f = &call["function"];
+                    if let Some(name) = f["name"].as_str() {
+                        self.name.push_str(name);
+                    }
+                    if let Some(args) = f["arguments"].as_str() {
+                        self.arguments.push_str(args);
+                    }
+                }
+            }
+            if !choice["finish_reason"].is_null() {
+                if choice["finish_reason"] != if chat { "stop" } else { "tool_calls" } {
+                    return Err(());
+                }
+                self.ended = true;
+            }
+        }
+        if self.arguments.len() > 65536 || self.name.len() > 64 {
+            return Err(());
+        }
+        Ok(None)
+    }
+
+    fn preview(&self) -> String {
+        // 预览只展示已闭合的文本，半个转义字符或未完成的条目等下一帧。
+        let mut rest = self.arguments.as_str();
+        let mut lines = Vec::new();
+        while let Some(index) = rest.find('"') {
+            rest = &rest[index..];
+            let mut parser = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let Some(Ok(text)) = parser.next() else { break };
+            rest = rest[parser.byte_offset()..].trim_start();
+            if rest.is_empty() || rest.starts_with(':') {
+                continue;
+            }
+            if lines.len() >= 31 || text.chars().any(char::is_control) || text.chars().count() > 240
+            {
+                break;
+            }
+            lines.push(text);
+        }
+        lines.join("\n")
+    }
+}
+
+pub fn receive(tx: &Transaction<'_>, id: i64, seq: u32, frame: &str) -> rusqlite::Result<Value> {
+    let row:Option<(String,String,String)> = tx.query_row(
+        "SELECT api, stream_state, kind FROM tasks WHERE id=? AND status='planning' AND stream_state IS NOT NULL",
+        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).optional()?;
+    let Some((api, raw, kind)) = row else {
+        return Ok(json!({"error":"任务已结束"}));
+    };
+    let Ok(mut state) = serde_json::from_str::<State>(&raw) else {
+        return Ok(json!({"error":"接收进度损坏"}));
+    };
+    if state.seq.checked_add(1) != Some(seq) {
+        return Ok(json!({"error":"回复顺序不匹配"}));
+    }
+    state.seq = seq;
+    let data = frame
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let chat = kind == "chat";
+    match state.consume(&api, data.trim(), chat) {
+        Ok(None) => {
+            let preview = if chat {
+                state.arguments.clone()
+            } else {
+                state.preview()
+            };
+            tx.execute(
+                "UPDATE tasks SET stream_state=?, preview=? WHERE id=? AND status='planning'",
+                params![json!(state).to_string(), preview, id],
+            )?;
+            return Ok(json!({"v":1,"finished":false,"preview":preview}));
+        }
+        Ok(Some(response)) => {
+            messages::complete(tx, id, &response, None)?;
+        }
+        Err(()) => {
+            messages::complete(tx, id, &Value::Null, Some(Failure::Invalid))?;
+        }
+    }
+    Ok(json!({"v":1,"finished":true}))
+}

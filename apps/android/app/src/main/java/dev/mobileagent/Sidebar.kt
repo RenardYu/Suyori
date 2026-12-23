@@ -1,0 +1,135 @@
+package dev.mobileagent
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Composable
+internal fun Glyph(name: String, tint: Color = ink) {
+    Canvas(Modifier.size(24.dp).semantics { contentDescription = name }) {
+        scale(size.width / 24f, pivot = Offset.Zero) {
+            fun line(x: Int, y: Int, u: Int, v: Int) =
+                drawLine(tint, Offset(x.toFloat(), y.toFloat()), Offset(u.toFloat(), v.toFloat()), 2f, StrokeCap.Round)
+            when (name) {
+                "菜单" -> { line(3,8,21,8); line(3,16,15,16) }
+                "搜索" -> { drawCircle(tint, 7.5f, Offset(10f,10f), style = Stroke(2f)); line(16,16,22,22) }
+                "发送" -> { line(12,4,12,20); line(5,11,12,4); line(12,4,19,11) }
+                "停止" -> drawRoundRect(tint, Offset(6f,6f), Size(12f,12f), CornerRadius(2f))
+                "模型配置" -> {
+                    line(2,7,7,7); line(13,7,22,7); line(2,17,11,17); line(17,17,22,17)
+                    drawCircle(tint,3f,Offset(10f,7f),style=Stroke(2f))
+                    drawCircle(tint,3f,Offset(14f,17f),style=Stroke(2f))
+                }
+                "权限管理" -> {
+                    line(3,6,12,2); line(12,2,21,6); line(21,6,20,16); line(20,16,12,22)
+                    line(12,22,4,16); line(4,16,3,6); line(8,12,11,15); line(11,15,16,9)
+                }
+                "当前任务" -> { line(4,7,20,7); line(4,12,20,12); line(4,17,14,17) }
+                "新建" -> {
+                    line(12,4,6,4); line(4,6,4,18); line(6,20,18,20); line(20,18,20,12)
+                    line(10,14,21,3); line(10,14,13,13); line(13,13,22,4)
+                }
+                else -> { line(3,12,21,12); line(12,3,12,21) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    var search by remember { mutableStateOf(false) }
+    val matches = store.tasks.filter { it.title.contains(query.trim(), true) || it.goal.contains(query.trim(), true) || it.text.contains(query.trim(), true) }
+    ModalDrawerSheet(Modifier.fillMaxWidth(.83f), drawerContainerColor = Color.White, drawerShape = RoundedCornerShape(0.dp)) {
+        Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 22.dp, vertical = 12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Mobile Agent", Modifier.weight(1f), fontSize = 23.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                Surface(shape = CircleShape, color = Color.White, shadowElevation = 2.dp) {
+                    IconButton({ search = !search; query = "" }) { if (search) Text("关闭") else Glyph("搜索") }
+                }
+            }
+            if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(top = 12.dp),
+                placeholder = { Text("搜索最近 30 条") }, shape = CircleShape, singleLine = true)
+            LazyColumn(Modifier.weight(1f).padding(top = 16.dp)) {
+                if (!search) {
+                    items(listOf("模型配置" to Panel.MODELS, "权限管理" to Panel.ACCESS)) { (label, panel) ->
+                        Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Glyph(label)
+                            Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 17.sp, color = ink)
+                            Text(if (panel == Panel.MODELS) store.effective?.label ?: "离线整理" else store.mode.label, color = quiet, fontSize = 13.sp)
+                        }
+                    }
+                    item { HorizontalDivider(Modifier.padding(vertical = 18.dp), color = mist) }
+                }
+                item { Text(if (search) "搜索结果" else "最近记录", color = quiet, fontSize = 13.sp) }
+                if (matches.isEmpty()) item { Text(if (search) "没有匹配的记录" else "暂无记录", Modifier.padding(vertical = 18.dp), color = quiet) }
+                items(matches, key = { it.thread }) { task ->
+                    Row(Modifier.fillMaxWidth().clickable { store.open(task); close() }.heightIn(min = 52.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(task.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = if (store.current == task.thread) accent else ink)
+                        if (task.active) Text(task.label, color = accent, fontSize = 12.sp)
+                    }
+                }
+                if (!search && store.tasks.any { !it.active }) item {
+                    TextButton({ show(Panel.CLEAR) }, enabled = !store.busy && !store.waiting) { Text("清空历史", color = quiet) }
+                }
+            }
+            Button({ store.open(store.active); close() }, Modifier.heightIn(min = 52.dp)) {
+                Glyph(if (store.active == null) "新建" else "当前任务", Color.White)
+                Text(if (store.active == null) "  新建" else "  当前任务", fontSize = 16.sp)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AccessSheet(store: Workspace, close: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = close, containerColor = Color.White,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 10.dp)) {
+            Text("权限管理", fontWeight = FontWeight.Bold, fontSize = 22.sp, modifier = Modifier.padding(12.dp))
+            if (store.waiting) Text("停止接收后可更改权限。", Modifier.padding(12.dp), color = quiet)
+            AccessMode.entries.forEach { mode ->
+                val selected = mode == store.mode
+                Row(Modifier.fillMaxWidth().background(if (selected) mist else Color.Transparent, RoundedCornerShape(18.dp))
+                    .clickable(enabled = !store.waiting && !store.busy) { store.setAccess(mode) }.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(mode.label, color = ink, fontWeight = FontWeight.SemiBold)
+                        Text(mode.detail, fontSize = 13.sp, color = quiet)
+                    }
+                    if (selected) Text("✓", color = accent)
+                }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = mist)
+            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("显示系统分享入口", Modifier.weight(1f))
+                Switch(checked = store.sharing, onCheckedChange = store::allowSharing)
+            }
+            Text("聊天记录和清单草稿保存在本机。分享时由你选择接收方。", Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
+            Button(close, Modifier.fillMaxWidth().padding(12.dp)) { Text("完成") }
+        }
+    }
+}

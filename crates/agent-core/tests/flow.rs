@@ -1,0 +1,509 @@
+use agent_core::dispatch;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Workspace(String);
+
+impl Workspace {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "agent-{}-{}.sqlite",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self(std::env::temp_dir().join(name).to_str().unwrap().into())
+    }
+
+    fn run(&self, mut request: Value) -> Value {
+        request["v"] = json!(1);
+        serde_json::from_str(&dispatch(&self.0, &request.to_string())).unwrap()
+    }
+
+    fn cloud(&self) -> Value {
+        self.run(json!({"op":"start","goal":"准备汇报","grant":"once","model":"example-model"}))
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn completion() -> Value {
+    json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+        "type":"function","function":{"name":"save_checklist","arguments":
+            json!({"title":"汇报","items":["确认时间，预留讨论","完成 PPT"]}).to_string()}
+    }]}}]})
+}
+
+#[test]
+fn offline_reopen_approve_once() {
+    let db = Workspace::new();
+    let start = db.run(json!({"op":"start","goal":"出行：车票、住宿\n行李 🎒","model":""}));
+    assert!(start["request"].is_null());
+    assert_eq!(
+        start["tasks"][0]["text"],
+        "# 出行\n\n- [ ] 车票\n- [ ] 住宿\n- [ ] 行李 🎒"
+    );
+    assert_eq!(db.run(json!({"op":"list"})), start);
+    assert!(db.cloud()["error"].is_string());
+    assert!(db.run(json!({"op":"approve","id":1,"text":"替换"}))["error"].is_string());
+    let saved = db.run(json!({"op":"approve","id":1}));
+    assert_eq!(saved["tasks"][0]["status"], "saved");
+    assert_eq!(saved["tasks"][0]["text"], start["tasks"][0]["text"]);
+    assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    assert!(db.run(json!({"op":"cancel","id":1}))["error"].is_string());
+}
+
+#[test]
+fn cancelled_callback_cannot_affect_next_task() {
+    let db = Workspace::new();
+    db.cloud();
+    assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    assert_eq!(
+        db.run(json!({"op":"cancel","id":1}))["tasks"][0]["status"],
+        "cancelled"
+    );
+    db.run(json!({"op":"clear"}));
+    db.cloud();
+    let stale = db.run(json!({"op":"complete","id":1,"response":completion()}));
+    assert!(stale["error"].is_string());
+    let state = db.run(json!({"op":"clear"}));
+    assert_eq!(state["tasks"][0]["id"], 2);
+    assert_eq!(state["tasks"][0]["status"], "planning");
+}
+
+#[test]
+fn provider_has_no_history_and_requires_review() {
+    let db = Workspace::new();
+    db.run(json!({"op":"start","goal":"private note","model":""}));
+    db.run(json!({"op":"approve","id":1}));
+    let req = db.cloud();
+    assert!(!req["request"].to_string().contains("private note"));
+    assert_eq!(
+        req["request"]["tool_choice"]["function"]["name"],
+        "save_checklist"
+    );
+    assert_eq!(req["request"]["parallel_tool_calls"], false);
+    let result = db.run(json!({"op":"complete","id":2,"response":completion()}));
+    assert_eq!(result["tasks"][0]["status"], "review");
+    assert!(db.run(json!({"op":"complete","id":2,"response":completion()}))["error"].is_string());
+    let saved = db.run(json!({"op":"approve","id":2}));
+    let text = &saved["tasks"][0]["text"];
+    let next = db.run(json!({"op":"start","goal":text,"model":""}));
+    assert_eq!(next["tasks"][0]["text"], *text);
+    assert_eq!(next["tasks"][1]["status"], "saved");
+}
+
+#[test]
+fn reject_invalid_tool_calls_and_transport_failures() {
+    let mut unknown = completion();
+    unknown["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = json!("other");
+    let mut batch = completion();
+    let calls = batch["choices"][0]["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap();
+    calls.push(calls[0].clone());
+    let mut extra = completion();
+    extra["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+        json!(r#"{"title":"X","items":["Y"],"path":"somewhere"}"#);
+    let mut truncated = completion();
+    truncated["choices"][0]["finish_reason"] = json!("length");
+    for response in [Value::Null, json!({}), unknown, batch, extra, truncated] {
+        let db = Workspace::new();
+        db.cloud();
+        let result = db.run(json!({"op":"complete","id":1,"response":response}));
+        assert_eq!(result["tasks"][0]["status"], "failed");
+        assert_eq!(result["tasks"][0]["text"], "");
+        assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    }
+}
+
+#[test]
+fn validate_version_fields_and_size() {
+    let db = Workspace::new();
+    for input in [
+        "{",
+        r#"{"op":"list","v":2}"#,
+        r#"{"op":"clear","v":1,"key":"x"}"#,
+        r#"{"op":"delete","v":1}"#,
+    ] {
+        assert!(dispatch(&db.0, input).contains("error"));
+    }
+    for goal in [
+        " ".to_string(),
+        "X：".to_string(),
+        "目".repeat(241),
+        "a,".repeat(31),
+    ] {
+        assert!(db.run(json!({"op":"start","goal":goal,"model":""}))["error"].is_string());
+    }
+    assert_eq!(db.run(json!({"op":"list"}))["tasks"], json!([]));
+}
+
+#[test]
+fn concurrent_approvals_have_one_winner() {
+    let db = Workspace::new();
+    db.run(json!({"op":"start","goal":"test","model":""}));
+    std::thread::scope(|pool| {
+        let approve = || db.run(json!({"op":"approve","id":1}));
+        let other = pool.spawn(approve);
+        let responses = [approve(), other.join().unwrap()];
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|r| r["tasks"][0]["status"] == "saved")
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn providers_keep_one_validated_tool_and_reject_unknown_routes() {
+    let db = Workspace::new();
+    let mut start = json!({"op":"start","goal":"准备汇报","grant":"once","model":"deepseek-flash","provider":"other"});
+    assert!(db.run(start.clone())["error"].is_string());
+    start["provider"] = json!("deepseek");
+    let body = db.run(start)["request"].clone();
+    assert_eq!(body["model"], "deepseek-flash");
+    assert!(body.get("parallel_tool_calls").is_none());
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body["tools"][0]["function"].get("strict").is_none());
+    assert_eq!(body["tool_choice"]["function"]["name"], "save_checklist");
+    let done = db.run(json!({"op":"complete","id":1,"response":completion()}));
+    assert_eq!(done["tasks"][0]["status"], "review");
+
+    let openai = Workspace::new()
+        .run(json!({"op":"start","goal":"准备汇报","grant":"once","model":"gpt-5.4-mini","provider":"openai"}));
+    assert_eq!(openai["request"]["tools"][0]["function"]["strict"], true);
+    assert_eq!(openai["request"]["parallel_tool_calls"], false);
+    assert!(openai["request"].get("thinking").is_none());
+}
+
+fn sol_start(db: &Workspace) -> Value {
+    db.run(json!({"op":"start","goal":"你好","grant":"once","model":"gpt-6.2-sol","provider":"openai"}))
+}
+
+fn sol_reply() -> Value {
+    json!({"status":"completed","output":[
+        {"type":"reasoning","summary":[]},
+        {"type":"function_call","name":"save_checklist","status":"completed",
+        "arguments":json!({"title":"问候","items":["打个招呼"]}).to_string()}
+    ]})
+}
+
+#[test]
+fn sol_uses_stateless_responses_and_requires_review() {
+    let db = Workspace::new();
+    let started = sol_start(&db);
+    let body = &started["request"];
+    assert_eq!(started["api"], "responses");
+    assert_eq!(body["input"], "你好");
+    assert_eq!(body["model"], "gpt-6.2-sol");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["parallel_tool_calls"], false);
+    assert_eq!(body["tools"][0]["strict"], true);
+    assert_eq!(body["tools"][0]["name"], "save_checklist");
+    assert_eq!(
+        body["tool_choice"],
+        json!({"type":"function","name":"save_checklist"})
+    );
+    assert!(body.get("messages").is_none() && body.get("reasoning_effort").is_none());
+    let got = db.run(json!({"op":"complete","id":1,"response":sol_reply()}));
+    assert_eq!(got["tasks"][0]["status"], "review");
+    assert_eq!(got["tasks"][0]["text"], "# 问候\n\n- [ ] 打个招呼");
+    assert_eq!(
+        db.run(json!({"op":"approve","id":1}))["tasks"][0]["status"],
+        "saved"
+    );
+}
+
+#[test]
+fn sol_fails_closed_on_wrong_protocol_or_extra_actions() {
+    let mut incomplete = sol_reply();
+    incomplete["status"] = json!("incomplete");
+    let mut mixed = sol_reply();
+    let calls = mixed["output"].as_array_mut().unwrap();
+    calls.push(calls[1].clone());
+    let mut refused = sol_reply();
+    refused["output"][0] = json!({"type":"message","content":[{"type":"refusal"}]});
+    let mut extra = sol_reply();
+    extra["output"][1]["arguments"] = json!(r#"{"title":"x","items":["y"],"approved":true}"#);
+    let mut unknown = sol_reply();
+    unknown["output"][1]["name"] = json!("other");
+    for response in [incomplete, mixed, refused, extra, unknown, completion()] {
+        let db = Workspace::new();
+        sol_start(&db);
+        let got = db.run(json!({"op":"complete","id":1,"response":response}));
+        assert_eq!(got["tasks"][0]["status"], "failed");
+        assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    }
+    let db = Workspace::new();
+    assert_eq!(db.cloud()["api"], "chat");
+    let got = db.run(json!({"op":"complete","id":1,"response":sol_reply()}));
+    assert_eq!(got["tasks"][0]["status"], "failed");
+}
+
+#[test]
+fn only_known_error_categories_survive_restart() {
+    let db = Workspace::new();
+    sol_start(&db);
+    let unknown = json!({"kind":"http","status":400,"message":"do not store"});
+    assert!(
+        db.run(json!({"op":"complete","id":1,"response":null,"failure":unknown}))["error"]
+            .is_string()
+    );
+    let failure = json!({"kind":"http","status":400,"reason":"reasoning"});
+    let done = db.run(json!({"op":"complete","id":1,"response":sol_reply(),"failure":failure}));
+    assert_eq!(done["tasks"][0]["status"], "failed");
+    let recovered = db.run(json!({"op":"list"}));
+    let message = recovered["tasks"][0]["failure"].as_str().unwrap();
+    assert!(message.contains("HTTP 400") && message.contains("推理"));
+}
+
+fn stream_start(db: &Workspace, model: &str) -> Value {
+    db.run(json!({"op":"start","goal":"测试","model":model,"provider":"openai","grant":"once","stream":true}))
+}
+
+fn frame(db: &Workspace, seq: usize, data: Value) -> Value {
+    db.run(json!({"op":"event","id":1,"seq":seq,"frame":format!("data: {data}\n\n")}))
+}
+
+#[test]
+fn cloud_requires_grant_and_offline_never_makes_a_request() {
+    let db = Workspace::new();
+    let start = db.run(json!({"op":"start","model":"gpt-6.2-sol","goal":"测试"}));
+    assert!(start["error"].is_string());
+    let list = db.run(json!({"op":"list"}));
+    assert!(list["tasks"].as_array().unwrap().is_empty());
+    let local = stream_start(&db, "");
+    assert!(local["request"].is_null() && local["api"].is_null());
+}
+
+#[test]
+fn responses_preview_reopens_without_authorizing_a_partial_call() {
+    let db = Workspace::new();
+    assert_eq!(stream_start(&db, "gpt-6.2-sol")["request"]["stream"], true);
+    let delta = json!({"type":"response.function_call_arguments.delta","delta":"{\"title\":\"问候\",\"items\":[\"打"});
+    assert_eq!(frame(&db, 1, delta.clone())["preview"], "问候");
+    assert!(frame(&db, 1, delta.clone())["error"].is_string());
+    assert_eq!(db.run(json!({"op":"list"}))["tasks"][0]["text"], "问候");
+    assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    assert_eq!(
+        frame(
+            &db,
+            2,
+            json!({"type":"response.completed","response":sol_reply()})
+        )["finished"],
+        true
+    );
+    assert_eq!(db.run(json!({"op":"list"}))["tasks"][0]["status"], "review");
+    assert!(frame(&db, 3, delta)["error"].is_string());
+}
+
+#[test]
+fn chat_stream_waits_for_done_and_rejects_extra_calls() {
+    for extra in [false, true] {
+        let db = Workspace::new();
+        stream_start(&db, "gpt-5.4-mini");
+        let start = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"save_checklist","arguments":"{\"title\":\"一\","}}]}}]});
+        assert_eq!(frame(&db, 1, start)["preview"], "一");
+        let end = json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":if extra {1}else{0},"function":{"arguments":"\"items\":[\"二\"]}"}}]}}]});
+        let got = frame(&db, 2, end);
+        if !extra {
+            assert_eq!(got["finished"], false);
+            let done = db.run(json!({"op":"event","id":1,"seq":3,"frame":"data: [DONE]\r\n\r\n"}));
+            assert_eq!(done["finished"], true);
+        }
+        assert_eq!(
+            db.run(json!({"op":"list"}))["tasks"][0]["status"],
+            if extra { "failed" } else { "review" }
+        );
+    }
+}
+
+#[test]
+fn interrupted_preview_is_read_only_and_cancel_drops_it() {
+    for cancel in [false, true] {
+        let db = Workspace::new();
+        stream_start(&db, "gpt-6.2-sol");
+        let part = json!({"type":"response.function_call_arguments.delta","delta":"{\"title\":\"已收到\","});
+        frame(&db, 1, part.clone());
+        let op = if cancel {
+            json!({"op":"cancel","id":1})
+        } else {
+            json!({"op":"complete","id":1,"response":null,"failure":{"kind":"network"}})
+        };
+        assert_eq!(
+            db.run(op)["tasks"][0]["text"],
+            if cancel { "" } else { "已收到" }
+        );
+        assert!(frame(&db, 2, part)["error"].is_string());
+        assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    }
+}
+
+#[test]
+fn chat_streams_without_actions_or_hidden_history() {
+    let db = Workspace::new();
+    assert!(
+        db.run(json!({"op":"start","kind":"chat","goal":"问","model":""}))["error"].is_string()
+    );
+    for (id, model) in [(1, "gpt-6.2-sol"), (2, "example-model")] {
+        let result=db.run(json!({"op":"start","goal":"问","model":model,"kind":"chat","grant":"once","stream":true}));
+        assert!(result["request"]["tools"].is_null());
+        assert_eq!(result["tasks"][0]["kind"], "chat");
+        let send = |seq: u32, data: String| {
+            db.run(json!({"op":"event","id":id,"seq":seq,"frame":format!("data: {data}")}))
+        };
+        let delta = if id == 1 {
+            json!({"type":"response.output_text.delta","delta":"早安"})
+        } else {
+            json!({"choices":[{"delta":{"content":"早安"}}]})
+        };
+        assert_eq!(send(1, delta.to_string())["preview"], "早安");
+        assert_eq!(db.run(json!({"op":"list"}))["tasks"][0]["text"], "早安");
+        let end = if id == 1 {
+            send(2,json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"早安🌤"}]}]}}).to_string())
+        } else {
+            assert_eq!(
+                result["request"]["messages"],
+                json!([{"role":"user","content":"问"}])
+            );
+            send(
+                2,
+                json!({"choices":[{"delta":{"content":"🌤"},"finish_reason":"stop"}]}).to_string(),
+            );
+            send(3, "[DONE]".into())
+        };
+        assert_eq!(end["finished"], true);
+        let rows = db.run(json!({"op":"list"}));
+        assert_eq!(rows["tasks"][0]["text"], "早安🌤");
+        assert_eq!(rows["tasks"][0]["status"], "saved");
+        assert!(db.run(json!({"op":"approve","id":id}))["error"].is_string());
+    }
+}
+
+#[test]
+fn chat_rejects_actions_and_partial_answers() {
+    let truncated = json!({"choices":[{"finish_reason":"length","message":{"content":"半句"}}]});
+    let mixed = json!({"choices":[{"finish_reason":"stop","message":{"content":"文字","tool_calls":[{}]}}]});
+    for (model, reply) in [
+        ("gpt-6.2-sol", sol_reply()),
+        ("example", completion()),
+        ("example", truncated),
+        ("example", mixed),
+    ] {
+        let db = Workspace::new();
+        let start = db.run(json!({
+            "op":"start","kind":"chat","model":model,"goal":"测试","grant":"direct"
+        }));
+        assert!(start["request"]["tools"].is_null());
+        let result = db.run(json!({"op":"complete","id":1,"response":reply}));
+        assert_eq!(result["tasks"][0]["status"], "failed");
+        assert_eq!(result["tasks"][0]["text"], "");
+        assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    }
+}
+
+fn ask(db: &Workspace, thread: Option<i64>, goal: &str) -> Value {
+    db.run(json!({"op":"start","kind":"chat","thread":thread,"model":"example","grant":"once","goal":goal}))
+}
+
+fn answer(db: &Workspace, start: &Value, text: &str) {
+    let result = db.run(json!({"op":"complete","id":start["tasks"][0]["id"],
+        "response":{"choices":[{"finish_reason":"stop","message":{"content":text}}]}}));
+    assert_eq!(result["tasks"][0]["status"], "saved");
+}
+
+#[test]
+fn conversations_resume_without_leaking_other_chats_or_partial_turns() {
+    let db = Workspace::new();
+    answer(&db, &ask(&db, None, "城市"), "成都");
+    let other = ask(&db, None, "私密");
+    assert_eq!(
+        other["request"]["messages"],
+        json!([{"role":"user","content":"私密"}])
+    );
+    answer(&db, &other, "无关");
+    let cancel = ask(&db, Some(1), "取消");
+    db.run(json!({"op":"cancel","id":cancel["tasks"][0]["id"]}));
+    let failure = ask(&db, Some(1), "失败");
+    db.run(json!({"op":"complete","id":failure["tasks"][0]["id"],"response":null}));
+    let follow=db.run(json!({"op":"start","thread":1,"goal":"景点","kind":"chat","grant":"once","model":"gpt-6.2-sol","stream":true}));
+    assert_eq!(
+        follow["request"]["input"],
+        json!([
+            {"role":"user","content":"城市"},{"role":"assistant","content":"成都"},{"role":"user","content":"景点"}
+        ])
+    );
+    assert_eq!(follow["request"]["store"], false);
+    assert!(follow["request"]["tools"].is_null());
+    assert_eq!(follow["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(follow["tasks"][0]["title"], "城市");
+    assert_eq!(follow["tasks"][0]["thread"], 1);
+    assert_eq!(follow["tasks"][0]["goal"], "景点");
+    let rows = db.run(json!({"op":"history","thread":1,"before":follow["tasks"][0]["id"]}));
+    let states: Vec<_> = rows["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["saved", "cancelled", "failed"]);
+    let cleared = db.run(json!({"op":"clear"}));
+    assert_eq!(cleared["tasks"][0]["thread"], follow["tasks"][0]["id"]);
+    assert_eq!(cleared["tasks"][0]["title"], "景点");
+}
+
+#[test]
+fn reject_unknown_work_cross_provider_and_ungranted_context() {
+    let db = Workspace::new();
+    answer(&db, &ask(&db, None, "私密"), "答");
+    let work = db.run(json!({"op":"start","model":"","goal":"工作"}));
+    db.run(json!({"op":"cancel","id":work["tasks"][0]["id"]}));
+    for result in [
+        ask(&db,Some(999),"未知"),ask(&db,Some(2),"工作"),
+        db.run(json!({"op":"start","thread":1,"model":"","goal":"工作"})),
+        db.run(json!({"op":"start","thread":1,"kind":"chat","goal":"未授权","model":"example"})),
+        db.run(json!({"op":"start","thread":1,"kind":"chat","grant":"once","provider":"deepseek","goal":"跨服务","model":"example"})),
+    ] {
+        assert!(result["error"].is_string());
+        assert!(result["request"].is_null());
+    }
+    assert_eq!(
+        db.run(json!({"op":"list"}))["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn context_limit_does_not_truncate_visible_history() {
+    let db = Workspace::new();
+    for i in 1..=33 {
+        let start = ask(&db, (i > 1).then_some(1), &i.to_string());
+        answer(&db, &start, "好");
+    }
+    let next = ask(&db, Some(1), "继续");
+    assert_eq!(next["tasks"].as_array().unwrap().len(), 1);
+    let messages = next["request"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 25);
+    assert_eq!(messages[0]["content"], "22");
+    assert_eq!(messages[24]["content"], "继续");
+    let page = db.run(json!({"op":"history","thread":1,"before":next["tasks"][0]["id"]}));
+    assert_eq!(page["tasks"].as_array().unwrap().len(), 30);
+    assert_eq!(page["tasks"][0]["goal"], "4");
+    let older = db.run(json!({"op":"history","thread":1,"before":page["tasks"][0]["id"]}));
+    assert_eq!(older["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(older["tasks"][0]["goal"], "1");
+    answer(&db, &next, &"字".repeat(21845));
+    answer(&db, &ask(&db, Some(1), "长文"), &"字".repeat(21845));
+    let bounded = ask(&db, Some(1), "再问");
+    assert_eq!(bounded["request"]["messages"].as_array().unwrap().len(), 3);
+}

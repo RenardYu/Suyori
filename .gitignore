@@ -1,0 +1,14 @@
+.tools/
+target/
+.DS_Store
+.gradle/
+.kotlin/
+build/
+local.properties
+xcuserdata/
+DerivedData/
+*.xcuserstate
+*.sqlite*
+*.keystore
+*.jks
+.env*

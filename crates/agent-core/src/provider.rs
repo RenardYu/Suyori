@@ -1,0 +1,266 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const TOOL: &str = "save_checklist";
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Checklist {
+    pub title: String,
+    pub items: Vec<String>,
+}
+
+impl Checklist {
+    // 本地模式只按分隔符整理，不推断用户未输入的事项。
+    pub fn local(goal: &str) -> Option<Self> {
+        // 复用上次成果时保留条目内部的逗号与冒号。
+        if let Some(markdown) = goal.strip_prefix("# ") {
+            let (title, body) = markdown.split_once('\n')?;
+            let items = body
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| line.strip_prefix("- [ ] ").unwrap_or(line).to_owned())
+                .collect();
+            return Self {
+                title: title.trim().into(),
+                items,
+            }
+            .checked();
+        }
+        let (title, body) = goal.split_once(['：', ':']).unwrap_or(("待办清单", goal));
+        let items = body
+            .split(['\n', '，', ',', '、', '；', ';'])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            title: title.trim().into(),
+            items,
+        }
+        .checked()
+    }
+
+    pub fn from_completion(api: &str, response: &Value) -> Option<Self> {
+        let args = if api == "responses" {
+            if response["status"] != "completed"
+                || !response["error"].is_null()
+                || !response["incomplete_details"].is_null()
+            {
+                return None;
+            }
+            // 推理项不代表工具调用。仅接受一个完成的清单函数，拒绝混合消息和额外操作。
+            let mut calls = response["output"]
+                .as_array()?
+                .iter()
+                .filter(|item| item["type"] != "reasoning");
+            let call = calls.next()?;
+            if calls.next().is_some()
+                || call["type"] != "function_call"
+                || call["name"] != TOOL
+                || call.get("status").is_some_and(|s| s != "completed")
+            {
+                return None;
+            }
+            call["arguments"].as_str()?
+        } else {
+            let [choice] = response["choices"].as_array()?.as_slice() else {
+                return None;
+            };
+            if choice["finish_reason"] != "tool_calls" || !choice["message"]["refusal"].is_null() {
+                return None;
+            }
+            let [call] = choice["message"]["tool_calls"].as_array()?.as_slice() else {
+                return None;
+            };
+            if call["type"] != "function" || call["function"]["name"] != TOOL {
+                return None;
+            }
+            call["function"]["arguments"].as_str()?
+        };
+        serde_json::from_str::<Self>(args).ok()?.checked()
+    }
+
+    fn checked(self) -> Option<Self> {
+        let valid = |s: &str, max| {
+            !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
+        };
+        (valid(&self.title, 60)
+            && (1..=30).contains(&self.items.len())
+            && self.items.iter().all(|item| valid(item, 240)))
+        .then_some(self)
+    }
+
+    pub fn render(&self) -> String {
+        let mut text = format!("# {}\n", self.title);
+        for item in &self.items {
+            text.push_str(&format!("\n- [ ] {item}"));
+        }
+        text
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    OpenAI,
+    DeepSeek,
+}
+
+impl Provider {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::OpenAI => "openai",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+}
+
+pub fn request(
+    provider: &Provider,
+    model: &str,
+    goal: &str,
+    chat: bool,
+    mut history: Vec<Value>,
+) -> (&'static str, Value) {
+    let openai = matches!(provider, Provider::OpenAI);
+    let responses =
+        openai && (model == "gpt-6" || model.starts_with("gpt-6.") || model.starts_with("gpt-6-"));
+    if chat {
+        history.push(json!({"role":"user","content":goal}));
+        return if responses {
+            (
+                "responses",
+                json!({"model":model,"input":history,"store":false}),
+            )
+        } else {
+            ("chat", json!({"model":model,"messages":history}))
+        };
+    }
+    let instructions = "Turn the goal into a concise, actionable checklist in the user's language. Propose a title of up to 60 characters and 1 to 30 single-line items of up to 240 characters each. Use plain text. The user must approve before saving.";
+    let mut function = json!({
+        "name": TOOL, "description":"Propose a checklist in the private app workspace.",
+        "parameters":{"type":"object","additionalProperties":false,"required":["title","items"],
+            "properties":{"title":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}}}
+    });
+    if openai {
+        function["strict"] = json!(true);
+    }
+    // GPT-6 的默认推理设置可能与 Chat 的函数工具冲突。提前选路，避免失败后重复计费。
+    if responses {
+        function["type"] = json!("function");
+        return (
+            "responses",
+            json!({
+                "model":model, "instructions":instructions, "input":goal, "store":false,
+                "tools":[function], "tool_choice":{"type":"function","name":TOOL},
+                "parallel_tool_calls":false
+            }),
+        );
+    }
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role":"system","content":instructions},{"role":"user","content": goal}],
+        "tool_choice":{"type":"function","function":{"name":TOOL}},
+        "tools":[{"type":"function","function":function}]
+    });
+    if openai {
+        body["parallel_tool_calls"] = json!(false);
+    } else {
+        body["thinking"] = json!({"type":"disabled"});
+    }
+    ("chat", body)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Failure {
+    Network,
+    Timeout,
+    Invalid,
+    Http {
+        status: u16,
+        #[serde(default)]
+        reason: Option<Reason>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Reasoning,
+    Quota,
+    Model,
+}
+
+impl Failure {
+    // 只保存固定原因和状态码，避免服务端错误文本回显密钥或用户输入。
+    pub fn message(&self) -> String {
+        match self {
+            Self::Network => "无法连接模型服务，请检查网络。".into(),
+            Self::Timeout => "等待模型超时，请稍后再试。".into(),
+            Self::Invalid => "模型响应过大或格式无效。".into(),
+            Self::Http { status, reason } => {
+                let detail = match (status, reason) {
+                    (400, Some(Reason::Reasoning)) => {
+                        "当前模型的推理设置与工具调用冲突，请切换模型。"
+                    }
+                    (_, Some(Reason::Quota)) => "API 额度不足，请检查计费设置。",
+                    (404, _) | (_, Some(Reason::Model)) => "模型不可用或未获授权，请刷新模型列表。",
+                    (400 | 422, _) => "服务拒绝了请求参数，请检查模型与工具兼容性。",
+                    (401, _) => "密钥验证失败，请更新 API Key。",
+                    (403, _) => "当前配置没有使用权限，请检查项目授权。",
+                    (429, _) => "请求受限，请检查额度或稍后重试。",
+                    (500..=599, _) => "模型服务暂时异常，请稍后重试。",
+                    _ => "模型接口请求失败。",
+                };
+                format!("{detail}（HTTP {status}）")
+            }
+        }
+    }
+}
+
+pub fn reply(api: &str, response: &Value) -> Option<String> {
+    if !response["error"].is_null() {
+        return None;
+    }
+    let mut text = String::new();
+    if api == "responses" {
+        if response["status"] != "completed" || !response["incomplete_details"].is_null() {
+            return None;
+        }
+        for item in response["output"].as_array()? {
+            if item["type"] == "reasoning" {
+                continue;
+            }
+            if item["type"] != "message"
+                || item["role"] != "assistant"
+                || item.get("status").is_some_and(|s| s != "completed")
+            {
+                return None;
+            }
+            for part in item["content"].as_array()? {
+                if part["type"] != "output_text" {
+                    return None;
+                }
+                text.push_str(part["text"].as_str()?);
+            }
+        }
+    } else {
+        let [choice] = response["choices"].as_array()?.as_slice() else {
+            return None;
+        };
+        let message = &choice["message"];
+        if choice["finish_reason"] != "stop"
+            || !message["tool_calls"].is_null()
+            || !message["function_call"].is_null()
+            || !message["refusal"].is_null()
+        {
+            return None;
+        }
+        text.push_str(message["content"].as_str()?);
+    }
+    (!text.trim().is_empty() && text.len() <= 65536).then_some(text)
+}

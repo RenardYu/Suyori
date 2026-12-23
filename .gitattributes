@@ -1,0 +1,4 @@
+crates/agent-core/migrations/*.sql text eol=lf
+apps/android/gradlew.bat text eol=crlf
+apps/android/gradlew text eol=lf
+scripts/*.sh text eol=lf
