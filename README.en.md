@@ -9,10 +9,10 @@
 
 Suyori connects directly to the model you choose. Conversations, attachment copies and file operations stay on your device. No desktop companion or self-hosted server is required.
 
-## Latest download · 0.1.0 preview · Build 12
+## Latest download · 0.1.0 preview · Build 13
 
-- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-android-debug.apk)** · Android 8.0+, debug-signed
-- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-ios-unsigned.ipa)** · iOS 17+, sign before installing
+- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.13/suyori-0.1.0-13-android-debug.apk)** · Android 8.0+, debug-signed
+- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.13/suyori-0.1.0-13-ios-unsigned.ipa)** · iOS 17+, sign before installing
 
 **[All versions, including the latest](docs/downloads.md)**
 
@@ -23,6 +23,7 @@ Tap **选择模型** (choose model) and enter your OpenAI or DeepSeek API key to
 - **Chat** · Ask a question and follow up in the same conversation. No folder access is required.
 - **Ask about a file** · Tap **+** → **添加文件** (attach files), choose meeting notes and send them with “List action items by owner and deadline.”
 - **Manage files** · Ask “Save those action items as tasks.txt.” The file goes into the default workspace on your phone. Tap **+** → **工作区** (workspace) to browse files or choose a folder for this conversation.
+- **Find photos** · Ask “Show me today’s photos.” Preview and select them in the conversation. Deletion requires separate confirmation.
 
 <p>
   <img src="docs/screenshots/android-attachment.png" alt="Message with an attachment" width="23%">

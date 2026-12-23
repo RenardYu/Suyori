@@ -9,10 +9,10 @@
 
 Suyori 直接连接你选择的模型，无需电脑常驻或自建服务器。对话记录和附件副本保存在手机上，文件操作也在本机执行。
 
-## 下载最新版 · 0.1.0 预览版 · 构建 12
+## 下载最新版 · 0.1.0 预览版 · 构建 13
 
-- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-android-debug.apk)**　Android 8.0+，调试签名
-- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
+- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.13/suyori-0.1.0-13-android-debug.apk)**　Android 8.0+，调试签名
+- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.13/suyori-0.1.0-13-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
 
 **[历史版本下载（含最新版）](docs/downloads.md)**
 
@@ -23,6 +23,7 @@ Suyori 直接连接你选择的模型，无需电脑常驻或自建服务器。�
 - **直接聊天**　问「这段话怎么写更清楚？」然后接着修改。普通问答无需授权文件夹。
 - **带着文件提问**　点「＋」→「添加文件」，选中会议记录，输入「提取每个人的待办和截止日期」，一起发送。
 - **管理手机文件**　直接说「把刚才的待办写成待办.txt」，文件会存到本机的默认工作区。点「＋」→「工作区」，可以查看文件，也能为这段对话另选文件夹。
+- **查找照片**　说「找一下今天的照片」，在对话里预览和勾选。删除前还需确认。
 
 <p>
   <img src="docs/screenshots/android-attachment.png" alt="附件与文字一起发送" width="23%">
