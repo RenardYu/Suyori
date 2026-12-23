@@ -1,4 +1,4 @@
-name: Mobile Agent
+name: Suyori
 on:
   pull_request:
   push:

@@ -14,12 +14,12 @@ targets:
     sources: [MobileAgent]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mobileagent
+        PRODUCT_BUNDLE_IDENTIFIER: dev.suyori
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "8"
-        INFOPLIST_KEY_CFBundleDisplayName: Mobile Agent
+        CURRENT_PROJECT_VERSION: "10"
+        INFOPLIST_KEY_CFBundleDisplayName: Suyori
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         SWIFT_OBJC_BRIDGING_HEADER: MobileAgent/Bridge.h
@@ -36,7 +36,7 @@ targets:
     sources: [Tests]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mobileagent.tests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.suyori.tests
         TARGETED_DEVICE_FAMILY: "1"
     dependencies:
       - target: MobileAgent
@@ -46,7 +46,7 @@ targets:
     sources: [UITests]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mobileagent.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.suyori.uitests
         TARGETED_DEVICE_FAMILY: "1"
         TEST_TARGET_NAME: MobileAgent
     dependencies:

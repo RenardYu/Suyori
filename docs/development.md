@@ -27,6 +27,18 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 本地 SDK 由 ANDROID_HOME 指定。调试产物在 `apps/android/app/build/outputs/` 下。Gradle 预构建阶段生成两种 ABI 的 JNI 动态库，并按 [Android 内存页兼容指南](https://developer.android.com/guide/practices/page-sizes) 设置 16 KiB 对齐。
 
+### Android 版本检测与发布约定
+
+构建 10 起显示名为 Suyori。Android applicationId 和 iOS Bundle ID 使用 dev.suyori，独立安装，不导入旧应用数据。Android 内部 Kotlin 命名空间和 JNI 桥仍为 dev.mobileagent，iOS 工程名仍为 MobileAgent。仓库改名后直接使用 [RenardYu/Suyori](https://github.com/RenardYu/Suyori)，不依赖旧地址跳转。
+
+- [Updates.kt](../apps/android/app/src/main/java/dev/mobileagent/Updates.kt) 匿名 GET [最近 30 条发布](https://api.github.com/repos/RenardYu/Suyori/releases?per_page=30)。[GitHub 的 latest 接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)不包含预发布。过滤草稿、无安装包或与标签不匹配的版本，按最大正整数构建号判断是否更新。
+- 标签使用 `vX.Y.Z-preview.N` 或 `vX.Y.Z`，安装包使用 `suyori-X.Y.Z-N-android-debug.apk`，忽略旧版 Mobile Agent 安装包。N 必须与 APK 的 versionCode 相同，持续递增。发布前用 aapt 和 apksigner 核验包名、构建号和与上版证书的一致性。检测依赖文件名，安装由系统验证签名。
+- 版本请求不携带模型凭据或会话内容，禁用重定向，响应上限 1 MiB。仅缓存检查时间、标签、构建号与失败标志。手动检查不受 24 小时限制。跳转目标只从固定仓库和已校验的标签构造，不执行静默下载或安装。
+
+## 应用图标
+
+[方形原稿](brand/suyori.png)为 2048 像素的 sRGB PNG。替换原稿后在 macOS 运行 `./scripts/app-icons.sh` 刷新两端资源。保留白底和完整画面，不预先绘制圆角。iOS 使用无透明通道的 1024 像素 AppIcon，侧栏使用独立的小图。Android 在 108 dp 自适应图层中居中放置约 72 dp 的方形图像，由桌面应用遮罩。Android 侧栏和 README 共用同一张 512 像素资源。
+
 ## 核心
 
 有本机 Rust 和 C 工具链时可执行 `./scripts/check.sh core`。C 编译器用于构建 SQLite。所有 Rust 构建使用锁文件。项目内工具目录 `.tools/` 与构建产物均忽略，不应随提交归档。

@@ -8,6 +8,8 @@ struct Sidebar: View {
     @State private var query = ""
     @State private var clearing = false
     @FocusState private var focused: Bool
+    private var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–" }
+    private var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–" }
     private var matches: [Job] {
         store.tasks.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
                 || $0.goal.localizedCaseInsensitiveContains(query) || $0.text.localizedCaseInsensitiveContains(query) }
@@ -16,7 +18,16 @@ struct Sidebar: View {
     var body: some View {
         VStack(spacing: 16) {
             HStack {
-                Text("Mobile Agent").font(.title2.bold())
+                Link(destination: URL(string: "https://github.com/RenardYu/Suyori/releases")!) {
+                    HStack(spacing: 10) {
+                        Image("Suyori").resizable().scaledToFit().frame(width: 46, height: 46)
+                            .clipShape(.rect(cornerRadius: 12)).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Suyori").font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                            Text("v\(version) · 构建 \(build)  ↗").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }.accessibilityLabel("Suyori，查看 GitHub 发布页")
                 Spacer()
                 Button {
                     query = ""

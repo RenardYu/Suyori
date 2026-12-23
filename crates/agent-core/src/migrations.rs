@@ -48,7 +48,7 @@ fn upgrade(tx: &Transaction<'_>, scripts: &[Migration]) -> Result<(), &'static s
         .map_err(|_| INVALID)?;
     let current = usize::try_from(version).map_err(|_| INVALID)?;
     if current > scripts.len() {
-        return Err("数据库来自更高版本，请更新 Mobile Agent 后再打开");
+        return Err("数据库来自更高版本，请更新 Suyori 后再打开");
     }
 
     // V1 尚无历史表，仅在旧表和唯一索引与出厂结构相同时接管。

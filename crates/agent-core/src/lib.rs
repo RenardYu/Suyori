@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 enum Command {
     List {},
     Start(messages::Start),
+    PhotoCount(messages::PhotoCount),
     History {
         thread: i64,
         before: i64,
@@ -51,6 +52,10 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
             tx.commit()?;
             return Ok(json!({"v":1,"tasks":tasks}));
         }
+        Command::PhotoCount(count) => match count.record(&tx)? {
+            Ok(()) => 1,
+            Err(message) => return Ok(json!({"error":message})),
+        },
         Command::Start(start) => {
             let result = match messages::submit(&tx, start)? {
                 Ok(submission) => submission,
@@ -88,7 +93,7 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
         Command::Clear {} => {
             // 清空时，未完成的追问独立保留，不再引用已删除的首轮。
             tx.execute(
-                "UPDATE tasks SET thread_id=NULL WHERE status='planning' AND thread_id IS NOT NULL",
+                "UPDATE tasks SET thread_id=NULL, work_thread=NULL WHERE status IN ('planning','review')",
                 [],
             )?;
             tx.execute(

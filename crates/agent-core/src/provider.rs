@@ -139,7 +139,7 @@ pub fn request(
             ("chat", json!({"model":model,"messages":history}))
         };
     }
-    let instructions = "Turn the goal into a concise, actionable checklist in the user's language. Propose a title of up to 60 characters and 1 to 30 single-line items of up to 240 characters each. Use plain text. The user must approve before saving.";
+    let instructions = "Turn the goal into a concise, actionable checklist in the user's language. Propose a title of up to 60 characters and 1 to 30 single-line items of up to 240 characters each. Use plain text. Use earlier checklists as context for revisions. The user must approve before saving. Never claim to have inspected or modified device data.";
     let mut function = json!({
         "name": TOOL, "description":"Propose a checklist in the private app workspace.",
         "parameters":{"type":"object","additionalProperties":false,"required":["title","items"],
@@ -151,18 +151,26 @@ pub fn request(
     // GPT-6 的默认推理设置可能与 Chat 的函数工具冲突。提前选路，避免失败后重复计费。
     if responses {
         function["type"] = json!("function");
+        let input = if history.is_empty() {
+            json!(goal)
+        } else {
+            history.push(json!({"role":"user","content":goal}));
+            json!(history)
+        };
         return (
             "responses",
             json!({
-                "model":model, "instructions":instructions, "input":goal, "store":false,
+                "model":model, "instructions":instructions, "input":input, "store":false,
                 "tools":[function], "tool_choice":{"type":"function","name":TOOL},
                 "parallel_tool_calls":false
             }),
         );
     }
+    history.insert(0, json!({"role":"system","content":instructions}));
+    history.push(json!({"role":"user","content":goal}));
     let mut body = json!({
         "model": model,
-        "messages": [{"role":"system","content":instructions},{"role":"user","content": goal}],
+        "messages": history,
         "tool_choice":{"type":"function","function":{"name":TOOL}},
         "tools":[{"type":"function","function":function}]
     });
@@ -263,4 +271,39 @@ pub fn reply(api: &str, response: &Value) -> Option<String> {
         text.push_str(message["content"].as_str()?);
     }
     (!text.trim().is_empty() && text.len() <= 65536).then_some(text)
+}
+
+// 仅支持原生执行器声明的操作。旧客户端仍走固定清单协议。
+pub fn enable_device_tools(body: &mut Value, api: &str) {
+    let instructions = "You are Suyori on Android. Answer naturally in the user's language. Use available tools for actual device requests. Never invent device data, tool results or actions. If a capability is missing or denied, explain the limit briefly. Do not turn questions or unsupported actions into checklists. Use save_checklist only to create or revise a requested checklist, pending approval. Only call one tool per step, never repeat a call. Request device data only when explicitly needed for this user's current request. open_settings only launches a screen; the user makes changes.";
+    let responses = api == "responses";
+    body["tool_choice"] = json!("auto");
+    if responses {
+        body["instructions"] = json!(instructions);
+        body["include"] = json!(["reasoning.encrypted_content"]);
+        if let Some(goal) = body["input"].as_str() {
+            body["input"] = json!([{"role":"user","content":goal}]);
+        }
+    } else {
+        body["messages"][0]["content"] = json!(instructions);
+    }
+    let strict = responses || body["tools"][0]["function"]["strict"] == true;
+    for (name, description, key, field) in [
+        ("count_images","Count images added to the phone media library in the latest 1-31 local calendar days including today. Only aggregate counts.","days",json!({"type":"integer","minimum":1,"maximum":31})),
+        ("device_status","Read the current battery percentage or available internal storage.","metric",json!({"type":"string","enum":["battery","storage"]})),
+        ("open_settings","Ask the user to open one system settings page. Cannot change settings.","page",json!({"type":"string","enum":["wifi","bluetooth","storage","app"]})),
+    ] {
+        let mut tool = json!({"name":name,"description":description,"parameters":{
+            "type":"object","properties":{(key):field},"required":[key],"additionalProperties":false
+        }});
+        if strict {
+            tool["strict"] = json!(true);
+        }
+        if responses {
+            tool["type"] = json!("function");
+        } else {
+            tool = json!({"type":"function","function":tool});
+        }
+        body["tools"].as_array_mut().unwrap().push(tool);
+    }
 }

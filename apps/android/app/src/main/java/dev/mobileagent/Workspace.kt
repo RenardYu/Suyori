@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 enum class AccessMode(val label: String, val detail: String) {
-    STANDARD("标准权限", "追问会携带本会话最近的完整问答，保存清单前需确认。"),
+    STANDARD("标准权限", "默认使用所选模型。工作可多次调用模型，读取设备数据发给模型前会询问。"),
     LOCAL("仅本机", "离线整理清单，暂停聊天和模型查询。");
 
     fun effective(selected: Provider?) = selected.takeUnless { this == LOCAL }
@@ -28,16 +28,18 @@ enum class AccessMode(val label: String, val detail: String) {
 }
 
 // 点击发送时固定当前输入和目标。一次授权只能用于本条消息。
-internal class Submission(val kind: String, val goal: String, val provider: Provider?, val model: String?, val thread: Long? = null) {
+internal class Submission(val kind: String, val goal: String, val provider: Provider?, val model: String?, val thread: Long? = null,
+                          val replace: Long? = null) {
     fun command(): JSONObject {
         val data = JSONObject().put("v", 1).put("op", "start").put("kind", kind).put("goal", goal)
-        if (thread != null && kind == "chat") data.put("thread", thread)
+        if (thread != null) data.put("thread", thread)
+        if (replace != null) data.put("replace", replace)
         if (provider == null) {
             require(kind == "work")
             return data.put("model", "")
         }
         return data.put("model", requireNotNull(model)).put("provider", provider.id)
-            .put("stream", true).put("grant", "once")
+            .put(if (kind == "work") "agent" else "stream", true).put("grant", "once")
     }
 }
 
@@ -48,9 +50,9 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     var tasks by mutableStateOf(emptyList<Record>())
         private set
     val active get() = tasks.firstOrNull { it.active }
-    // 聊天草稿按会话隔离，新聊天与工作区保留各自的输入。
+    // 新会话和已有会话各自保留未发送的文字。
     private val drafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
-    private val draftKey get() = if (kind == "chat" && current != null) "chat-$current" else kind
+    private val draftKey get() = if (current != null) "$kind-$current" else kind
     var input: String
         get() = drafts[draftKey].orEmpty()
         set(value) { drafts[draftKey] = value }
@@ -58,11 +60,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         private set
     var current by mutableStateOf<Long?>(null)
         private set
-    private var lastChat: Long? = null
+    private val last = mutableMapOf<String, Long?>()
 
     fun switchTab(type: String) {
         val job = active?.takeIf { it.kind == type }
-            ?: tasks.find { type == "chat" && it.thread == lastChat }
+            ?: tasks.find { it.kind == type && it.thread == last[type] }
         open(job, type)
     }
 
@@ -70,7 +72,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         if (busy) return
         kind = job?.kind ?: type
         current = job?.thread
-        if (kind == "chat") lastChat = current
+        last[kind] = current
     }
 
     internal suspend fun earlier(thread: Long, before: Long): List<Record> {
@@ -78,6 +80,14 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             .put("thread", thread).put("before", before))
         check(page.error == null)
         return page.tasks
+    }
+
+    internal val updates = Updates(app.getSharedPreferences("release-check", 0))
+    private var versionJob: Job? = null
+
+    fun checkUpdates(manual: Boolean = false) {
+        if (mode == AccessMode.LOCAL || versionJob?.isActive == true) return
+        versionJob = viewModelScope.launch { updates.checkNow(manual) }
     }
 
     private val profiles = Profiles(app)
@@ -90,6 +100,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
     fun setAccess(option: AccessMode) {
         if (busy || waiting) return
+        if (option == AccessMode.LOCAL) versionJob?.cancel()
         mode = option
         permissions.edit().putString("mode", option.name).apply()
     }
@@ -147,14 +158,36 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     fun approve(id: Long) = execute("approve", id)
     fun cancel(id: Long) = execute("cancel", id)
 
-    fun send() {
-        if (active != null || !ready || waiting || busy) return
-        val provider = effective
-        if (kind == "chat" && provider == null) {
-            error = "聊天需要选择联网模型"
+    private val review get() = active?.takeIf { it.thread == current && it.status == "review" }
+    val canSend get() = ready && !busy && !waiting && (active == null || review != null)
+    private var pendingPhoto: Submission? = null
+
+    fun send(askPhotos: () -> Unit, chooseModel: () -> Unit) {
+        if (!canSend || pendingPhoto != null) return
+        if (PhotoCount.matches(input, tasks.find { it.thread == current })) {
+            val query = Submission(kind, input, null, null, current, review?.id)
+            if (PhotoCount.available(getApplication())) {
+                execute("photo_count", message = query)
+            } else {
+                pendingPhoto = query
+                askPhotos()
+            }
             return
         }
-        execute("start", message = Submission(kind, input, provider, provider?.let(models::getValue), current.takeIf { kind == "chat" }))
+        val provider = effective
+        if (kind == "chat" && provider == null) {
+            chooseModel()
+            return
+        }
+        execute("start", message = Submission(kind, input, provider, provider?.let(models::getValue), current, review?.id))
+    }
+
+    fun photosGranted() {
+        val query = pendingPhoto ?: return
+        pendingPhoto = null
+        if (query.thread != current || query.kind != kind || query.goal != input || query.replace != review?.id) return
+        if (PhotoCount.available(getApplication())) execute("photo_count", message = query)
+        else error = "未获得照片权限，无法统计。可在系统设置中允许访问照片后重试。"
     }
 
     private fun execute(op: String, id: Long? = null, response: JSONObject? = null,
@@ -164,7 +197,10 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         busy = true
         operation = viewModelScope.launch {
             try {
-                val command = message?.command() ?: JSONObject().put("v", 1).put("op", op)
+                val command = if (op == "photo_count" && message != null) {
+                    val result = withContext(Dispatchers.IO) { PhotoCount.query(getApplication(), message.goal) }
+                    result.put("kind", message.kind).put("thread", message.thread).put("replace", message.replace)
+                } else message?.command() ?: JSONObject().put("v", 1).put("op", op)
                 if (id != null) command.put("id", id)
                 val token = if (provider != null) {
                     withContext(Dispatchers.IO) { runCatching { profiles.read(provider) }.getOrNull() }
@@ -192,17 +228,17 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 }
                 tasks = snapshot.tasks
                 if (op == "clear") {
-                    drafts.keys.filter { it.startsWith("chat-") }.forEach { drafts.remove(it) }
-                    lastChat = null
+                    drafts.keys.filter { "-" in it }.forEach { drafts.remove(it) }
+                    last.clear()
                     current = active?.thread
                     active?.let { kind = it.kind }
                 }
-                if (op == "start" || (op == "list" && current == null && active != null)) {
+                if (message != null || (op == "list" && current == null && active != null)) {
                     val remaining = if (message != null && input != message.goal) input else ""
                     if (message != null) drafts.remove(draftKey)
                     current = tasks.first().thread
                     kind = tasks.first().kind
-                    if (kind == "chat") lastChat = current
+                    last[kind] = current
                     if (remaining.isNotEmpty()) input = remaining
                 }
                 preview = ""
@@ -215,11 +251,46 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                error = "无法读取工作区，请重试"
+            } catch (e: Exception) {
+                error = when {
+                    op != "photo_count" -> "无法读取工作区，请重试"
+                    e is IllegalArgumentException -> "请指定最近 1 到 31 天的图片。"
+                    else -> "无法读取本机媒体库，请检查照片权限后重试。"
+                }
             } finally {
                 busy = false
             }
+        }
+    }
+
+    internal var tool by mutableStateOf<ToolPrompt?>(null)
+        private set
+
+    private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
+        val prompt = ToolPrompt(action, provider)
+        val allowed = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            tool = prompt
+            try {
+                prompt.answer.await() && active?.id == id && waiting && !busy
+            } finally {
+                if (tool === prompt) tool = null
+            }
+        }
+        if (!allowed) {
+            withContext(Dispatchers.Main) { if (active?.id == id) preview = "未授权 · " + action.label }
+            return JSONObject().put("error", "permission_denied")
+        }
+        return try {
+            val result = action.execute(getApplication())
+            withContext(Dispatchers.Main) {
+                if (active?.id == id) preview = "已调用 · " + action.label
+            }
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            JSONObject().put("error", "unavailable")
         }
     }
 
@@ -229,7 +300,12 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             var finished = false
             val reply = withContext(Dispatchers.IO) {
                 runCatching {
-                    requestJson(URL(provider.taskUrl(api)), token, request) { seq, frame ->
+                    val url = URL(provider.taskUrl(api))
+                    if (request.has("tools")) {
+                        runAgent(api, request, { body -> requestJson(url, token, body) }) {
+                            perform(id, provider, it)
+                        }
+                    } else requestJson(url, token, request) { seq, frame ->
                         val result = engine.receive(id, seq, frame)
                         finished = result.finished
                         if (!finished) withContext(Dispatchers.Main) {

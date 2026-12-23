@@ -2,6 +2,7 @@ package dev.mobileagent
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -10,6 +11,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -63,7 +68,18 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
     ModalDrawerSheet(Modifier.fillMaxWidth(.83f), drawerContainerColor = Color.White, drawerShape = RoundedCornerShape(0.dp)) {
         Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 22.dp, vertical = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Mobile Agent", Modifier.weight(1f), fontSize = 23.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                Row(Modifier.weight(1f).clickable(onClickLabel = "版本更新") { show(Panel.UPDATES) },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Image(painterResource(R.drawable.suyori), contentDescription = null,
+                        modifier = Modifier.size(46.dp).clip(RoundedCornerShape(12.dp)))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        Text(stringResource(R.string.app_name), fontSize = 21.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                        val update = store.updates.newer
+                        Text(if (update == null) "v${BuildConfig.VERSION_NAME} · 构建 ${BuildConfig.VERSION_CODE}  ›" else "有新版本 · 构建 ${update.code}  ›",
+                            color = if (update == null) quiet else accent, fontSize = 13.sp)
+                    }
+                }
                 Surface(shape = CircleShape, color = Color.White, shadowElevation = 2.dp) {
                     IconButton({ search = !search; query = "" }) { if (search) Text("关闭") else Glyph("搜索") }
                 }
@@ -130,6 +146,33 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
             }
             Text("聊天记录和清单草稿保存在本机。分享时由你选择接收方。", Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
             Button(close, Modifier.fillMaxWidth().padding(12.dp)) { Text("完成") }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun UpdateSheet(store: Workspace, close: () -> Unit) {
+    val updates = store.updates
+    val uri = LocalUriHandler.current
+    val local = store.mode == AccessMode.LOCAL
+    val newer = updates.newer
+    var openFailed by remember { mutableStateOf(false) }
+    val page = newer?.page ?: releasesPage
+    ModalBottomSheet(onDismissRequest = close, containerColor = Color.White,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(R.string.app_name), fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+            Text("当前版本 v${BuildConfig.VERSION_NAME} · 构建 ${BuildConfig.VERSION_CODE}", color = quiet)
+            Text(if (local) "仅本机模式已暂停自动检查。" else updates.message)
+            Text("在 GitHub 下载以 suyori- 开头的新版 APK，打开后选择「更新」。无需卸载。", color = quiet, fontSize = 14.sp)
+            if (openFailed) SelectionContainer { Text(page, color = accent) }
+            Button({ openFailed = runCatching { uri.openUri(page) }.isFailure }, Modifier.fillMaxWidth()) {
+                Text(if (newer == null) "查看 GitHub 发布页" else "前往 GitHub · 构建 ${newer.code}")
+            }
+            if (!local) TextButton({ store.checkUpdates(manual = true) }, Modifier.fillMaxWidth(),
+                enabled = !updates.checking) { Text("检查更新") }
         }
     }
 }

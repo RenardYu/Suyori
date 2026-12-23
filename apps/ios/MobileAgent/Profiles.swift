@@ -29,7 +29,7 @@ enum Provider: String, CaseIterable, Identifiable {
 }
 
 enum Profiles {
-    private static let service = "dev.mobileagent.profiles"
+    private static let service = "dev.suyori.profiles"
     private static func query(_ provider: Provider) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
          kSecAttrAccount as String: provider.rawValue]

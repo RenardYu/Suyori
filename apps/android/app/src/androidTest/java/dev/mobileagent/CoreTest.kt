@@ -142,7 +142,7 @@ class AccessTest {
                     assertEquals("once", cmd.getString("grant"))
                     val snapshot = engine.execute(cmd)
                     assertEquals("planning", snapshot.tasks.first().status)
-                    assertTrue(checkNotNull(snapshot.request).getBoolean("stream"))
+                    assertEquals(kind == "chat", checkNotNull(snapshot.request).optBoolean("stream"))
                     assertEquals(kind == "work", snapshot.request.has("tools"))
                     val id = snapshot.tasks.first().id
                     val action = JSONObject().put("v", 1).put("id", id)

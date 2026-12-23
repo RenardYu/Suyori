@@ -10,13 +10,13 @@ object Core {
 }
 
 data class Record(val id: Long, val status: String, val goal: String, val model: String, val text: String, val failure: String,
-                  val kind: String, val thread: Long, val title: String, val provider: String?) {
+                  val kind: String, val thread: Long, val title: String, val provider: String?, val photoCount: Boolean = false) {
     val active get() = status == "review" || status == "planning"
-    val label get() = when (status) {
+    val label get() = if (photoCount) "已统计" else when (status) {
         "review" -> "等待确认"
         "planning" -> if (kind == "chat") "回复中" else "规划中"
-        "saved" -> if (kind == "chat") "已回复" else "已保存"
-        "cancelled" -> "已取消"
+        "saved" -> if (kind == "chat" || !text.startsWith("# ")) "已回复" else "已保存"
+        "cancelled" -> if (text.isEmpty()) "已取消" else "旧稿"
         else -> "未完成"
     }
 }
@@ -38,7 +38,7 @@ internal class Engine(private val path: String) {
             val row = rows.getJSONObject(i)
             Record(row.getLong("id"), row.getString("status"), row.getString("goal"),
                 row.getString("model"), row.getString("text"), (row.opt("failure") as? String).orEmpty(),
-                row.getString("kind"), row.getLong("thread"), row.getString("title"), row.opt("provider") as? String)
+                row.getString("kind"), row.getLong("thread"), row.getString("title"), row.opt("provider") as? String, row.optBoolean("photoCount"))
         }
         return Snapshot(tasks, snapshot.optJSONObject("request"), snapshot.optString("api"), null)
     }

@@ -26,11 +26,11 @@ struct Job: Decodable, Identifiable {
 final class Workspace: ObservableObject {
     @Published var tasks = [Job]()
     private enum Draft: Hashable {
-        case work, chat(Int?)
+        case work(Int?), chat(Int?)
     }
     @Published private var drafts = [Draft: String]()
-    private var draftKey: Draft { kind == .chat ? .chat(current) : .work }
-    private var lastChat: Int?
+    private var draftKey: Draft { kind == .chat ? .chat(current) : .work(current) }
+    private var last = [ActivityKind: Int]()
     var input: String {
         get { drafts[draftKey] ?? "" }
         set { drafts[draftKey] = newValue }
@@ -51,11 +51,11 @@ final class Workspace: ObservableObject {
         guard !busy else { return }
         current = job?.thread
         self.kind = job?.kind ?? kind ?? self.kind
-        if self.kind == .chat { lastChat = current }
+        last[self.kind] = current
     }
 
     func switchTab(_ type: ActivityKind) {
-        let job = active?.kind == type ? active : tasks.first { type == .chat && $0.thread == lastChat }
+        let job = active?.kind == type ? active : tasks.first { $0.kind == type && $0.thread == last[type] }
         open(job, kind: type)
     }
 
@@ -114,6 +114,10 @@ final class Workspace: ObservableObject {
     var active: Job? { tasks.first(where: \.active) }
     var ready: Bool { !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    var canSend: Bool {
+        ready && !busy && !waiting && (active == nil || (active?.status == "review" && active?.thread == current))
+    }
+
     func reload() async { await run("list") }
     func clearHistory() async { await run("clear") }
     func approve(_ id: Int) async { await run("approve", id: id) }
@@ -132,12 +136,13 @@ final class Workspace: ObservableObject {
             let goal = input
             var token: String?
             if op == "start" {
-                guard active == nil, ready else { return }
+                guard ready, active == nil || (active?.status == "review" && active?.thread == current) else { return }
                 if kind == .chat && provider == nil {
                     error = "聊天需要选择联网模型"
                     return
                 }
-                if kind == .chat, let current { command["thread"] = current }
+                if let current { command["thread"] = current }
+                if let active { command["replace"] = active.id }
                 command["kind"] = kind.rawValue
                 command["goal"] = goal
                 command["model"] = provider?.model ?? ""
@@ -165,8 +170,8 @@ final class Workspace: ObservableObject {
             if op == "cancel" { network?.cancel(); waiting = false }
             preview = ""
             if op == "clear" {
-                drafts = drafts.filter { $0.key == .work || $0.key == .chat(nil) }
-                lastChat = nil
+                drafts = drafts.filter { $0.key == .work(nil) || $0.key == .chat(nil) }
+                last.removeAll()
                 current = active?.thread
                 if let active { kind = active.kind }
             }
@@ -175,7 +180,7 @@ final class Workspace: ObservableObject {
                 if op == "start" { drafts[draftKey] = nil }
                 current = tasks.first?.thread
                 kind = tasks.first?.kind ?? .work
-                if kind == .chat { lastChat = current }
+                last[kind] = current
                 if !remaining.isEmpty { input = remaining }
             }
             if let body = snapshot.request, let job = active, let provider, let token {

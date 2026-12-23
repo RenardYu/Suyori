@@ -507,3 +507,85 @@ fn context_limit_does_not_truncate_visible_history() {
     let bounded = ask(&db, Some(1), "再问");
     assert_eq!(bounded["request"]["messages"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn revise_review_in_one_work_thread_and_clear_safely() {
+    let db = Workspace::new();
+    db.cloud();
+    db.run(json!({"op":"complete","id":1,"response":completion()}));
+    let mut next = json!({"op":"start","thread":1,"grant":"once","model":"example-model","goal":"加上演练","agent":true});
+    assert!(db.run(next.clone())["error"].is_string());
+    next["replace"] = json!(99);
+    assert!(db.run(next.clone())["error"].is_string());
+    next["replace"] = json!(1);
+    let follow = db.run(next);
+    let row = &follow["tasks"][0];
+    assert_eq!(follow["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(row["thread"], 1);
+    assert_eq!(row["title"], "准备汇报");
+    let body = &follow["request"];
+    assert_eq!(body["tool_choice"], "auto");
+    assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(body["messages"][1]["content"], "准备汇报");
+    assert!(body["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("完成 PPT"));
+    assert_eq!(body["messages"][3]["content"], "加上演练");
+    assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+    let history = db.run(json!({"op":"history","thread":1,"before":row["id"]}));
+    assert_eq!(history["tasks"][0]["status"], "cancelled");
+    assert!(history["tasks"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("完成 PPT"));
+    let review = db.run(json!({"op":"complete","id":row["id"],"response":completion()}));
+    assert_eq!(review["tasks"][0]["status"], "review");
+    let clear = db.run(json!({"op":"clear"}));
+    assert_eq!(clear["tasks"][0]["thread"], row["id"]);
+    assert_eq!(clear["tasks"][0]["status"], "review");
+}
+
+#[test]
+fn local_photo_counts_never_leak_to_new_model_input() {
+    for kind in ["work", "chat"] {
+        let db = Workspace::new();
+        let photos = json!({"op":"photo_count","kind":kind,"goal":"私有图片问题","limited":true,
+            "days":[["2026-12-22",20],["2026-12-23",17]]});
+        let local = db.run(photos);
+        assert!(local["request"].is_null());
+        let row = &local["tasks"][0];
+        assert_eq!(row["photoCount"], true);
+        let answer = row["text"].as_str().unwrap();
+        assert!(answer.contains("37 张") && answer.contains("部分"));
+        let start=db.run(json!({"op":"start","kind":kind,"thread":1,"goal":"其他问题","grant":"once","model":"gpt-6","agent":kind=="work"}));
+        let body = start["request"].to_string();
+        assert!(!body.contains("私有图片问题") && !body.contains("37 张"));
+        assert_eq!(start["request"]["input"][0]["content"], "其他问题");
+        let done=db.run(json!({"op":"complete","id":2,"response":{"status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"回答"}]}]}}));
+        assert_eq!(done["tasks"][0]["text"], "回答");
+        assert_eq!(done["tasks"][0]["thread"], 1);
+        assert_eq!(done["tasks"].as_array().unwrap().len(), 1);
+        assert!(db.run(json!({"op":"start","kind":kind,"thread":1,"goal":"跨服务","grant":"once","model":"example","provider":"deepseek"}))["error"].is_string());
+    }
+}
+
+#[test]
+fn agent_only_accepts_approved_route_and_valid_results() {
+    let db = Workspace::new();
+    for item in [
+        json!({"op":"start","agent":true,"model":"","goal":"离线"}),
+        json!({"op":"start","agent":true,"model":"example","goal":"未授权"}),
+        json!({"op":"start","agent":true,"kind":"chat","model":"example","grant":"once","goal":"聊天"}),
+        json!({"op":"photo_count","kind":"work","goal":"错误","limited":false,"days":[]}),
+    ] {
+        assert!(db.run(item)["error"].is_string());
+    }
+    let start=db.run(json!({"op":"start","agent":true,"provider":"deepseek","grant":"once","model":"example","goal":"你好"}));
+    assert_eq!(start["request"]["thinking"]["type"], "disabled");
+    let done=db.run(json!({"op":"complete","id":1,"response":{"choices":[{"finish_reason":"stop","message":{"content":"你好呀"}}]}}));
+    assert_eq!(done["tasks"][0]["status"], "saved");
+    assert_eq!(done["tasks"][0]["text"], "你好呀");
+    assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+}

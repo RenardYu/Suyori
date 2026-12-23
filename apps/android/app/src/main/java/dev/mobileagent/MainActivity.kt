@@ -31,7 +31,7 @@ internal val accent = Color(0xFF3262ED)
 internal val paper = Color(0xFFFAFAFA)
 internal val samples = listOf(
     "周末出行：订车票、确认住宿、带充电器",
-    "项目发布：跑回归测试、核对版本号、整理更新说明",
+    "统计最近一周的图片数量",
     "采购清单：牛奶、咖啡豆、全麦面包"
 )
 

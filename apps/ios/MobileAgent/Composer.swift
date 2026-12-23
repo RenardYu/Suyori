@@ -11,9 +11,10 @@ struct Composer: View {
     var editing: FocusState<Bool>.Binding
     let show: (Panel) -> Void
     private var chat: Bool { store.kind == .chat }
-    private var canSend: Bool { store.ready && !store.busy && store.active == nil }
+    private var canSend: Bool { store.canSend }
     private var placeholder: String {
-        if chat { return store.current == nil ? "想问点什么？" : "继续追问…" }
+        if store.current != nil { return "继续追问…" }
+        if chat { return "想问点什么？" }
         return store.cloud ? "描述你想完成的事…" : "整理清单，例如出行：订票、收拾行李"
     }
 

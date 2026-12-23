@@ -1,6 +1,8 @@
 package dev.mobileagent
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,7 +31,7 @@ internal val ink = Color(0xFF181A1E)
 internal val mist = Color(0xFFEFEFF1)
 internal val quiet = Color(0xFF686A71)
 internal val amber = Color(0xFFA34518)
-internal enum class Panel { MODELS, ACCESS, CLEAR }
+internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES }
 
 @Composable
 internal fun Home(store: Workspace = viewModel()) {
@@ -44,6 +46,9 @@ internal fun Home(store: Workspace = viewModel()) {
         if (next == Panel.MODELS && store.active != null) {
             store.error = "请先完成或取消当前任务，再切换模型。"
         } else panel = if (next == Panel.MODELS && store.mode == AccessMode.LOCAL) Panel.ACCESS else next
+    }
+    LaunchedEffect(drawer.isOpen) {
+        if (drawer.isOpen) store.checkUpdates()
     }
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         Sidebar(store, ::show, ::close)
@@ -85,6 +90,7 @@ internal fun Home(store: Workspace = viewModel()) {
     }
     when (panel) {
         Panel.MODELS -> Settings(store) { panel = null }
+        Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
             text = { Text("所有已结束的聊天和工作记录都会从本机删除，包括最近 30 条以外的记录。") },
@@ -100,16 +106,6 @@ internal fun Home(store: Workspace = viewModel()) {
 
 @Composable
 private fun Conversation(store: Workspace, job: Record) {
-    if (job.kind == "work") {
-        val scroll = rememberScrollState()
-        LaunchedEffect(store.preview) {
-            if (store.waiting && !scroll.isScrollInProgress) scroll.scrollTo(scroll.maxValue)
-        }
-        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 6.dp, vertical = 20.dp)) {
-            Turn(store, job)
-        }
-        return
-    }
     val scroll = rememberLazyListState()
     var previous by remember { mutableStateOf(emptyList<Record>()) }
     var cursor by remember(job.id) { mutableLongStateOf(job.id) }
@@ -153,11 +149,29 @@ private fun Turn(store: Workspace, job: Record) {
             .background(mist, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp, vertical = 12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (live) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            Text(job.model.ifEmpty { "离线整理" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else job.label,
+            Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "离线整理" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else job.label,
                 Modifier.padding(start = if (live) 8.dp else 0.dp), color = quiet, fontSize = 13.sp)
         }
+        if (live) store.tool?.let { prompt ->
+            key(prompt) {
+                val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                    prompt.answer.complete(PhotoCount.available(context))
+                }
+                Text(prompt.action.label)
+                Text(if (prompt.action is DeviceAction.Open) "仅打开页面，设置由你修改。"
+                    else "仅将这次查询的数值发给 ${prompt.provider.label} 继续回答。", color = quiet, fontSize = 13.sp)
+                Row {
+                    Button({
+                        if (prompt.action is DeviceAction.Images && !PhotoCount.available(context)) {
+                            photos.launch(PhotoCount.permissions)
+                        } else prompt.answer.complete(true)
+                    }) { Text("允许一次") }
+                    TextButton({ prompt.answer.complete(false) }) { Text("拒绝") }
+                }
+            }
+        }
         if (body.isNotEmpty()) SelectionContainer {
-            if (job.kind == "work" && body.startsWith("# ")) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (job.kind == "work" && body.startsWith("# ") && body.contains("\n- [ ] ")) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(body.lineSequence().first().removePrefix("# "), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
                 body.lineSequence().drop(1).filter { it.isNotBlank() }.forEach {
                     Row { Text("○   ", color = quiet); Text(it.removePrefix("- [ ] "), lineHeight = 25.sp) }
@@ -165,17 +179,16 @@ private fun Turn(store: Workspace, job: Record) {
             } else Text(body, lineHeight = 26.sp)
         }
         if (job.status == "failed") Text(job.failure.ifBlank { "旧版未记录具体失败原因。" }, color = amber)
-        if (job.status == "review") Text("确认后保存到本机工作区", color = quiet, fontSize = 13.sp)
+        if (job.status == "review") Text(if (store.cloud) "可直接输入修改意见，确认后保存到本机" else "确认后保存到本机", color = quiet, fontSize = 13.sp)
         if (job.status == "planning" && !live) Text("仅保留已收到的预览。取消后可重新使用输入。")
         if (!live) Row(verticalAlignment = Alignment.CenterVertically) {
             if (job.active) {
                 if (job.status == "review") Button({ store.approve(job.id) }, enabled = !store.busy) { Text("确认保存") }
                 TextButton({ store.cancel(job.id) }, enabled = !store.busy) { Text("取消任务", color = quiet) }
             } else {
-                val edit = job.status == "saved" && job.kind == "work"
-                if (job.kind == "work" || job.status != "saved") TextButton({
+                val edit = job.status == "saved" && job.kind == "work" && job.model.isEmpty() && !job.photoCount && !store.cloud
+                if (edit || job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
                     store.input = if (edit) job.text else job.goal
-                    if (job.kind == "work") store.open(null)
                 },
                     enabled = store.active == null && store.input.isEmpty()) { Text(if (edit) "基于清单继续修改" else "重新使用输入") }
                 if (job.status == "saved" && store.sharing) TextButton({
@@ -192,7 +205,10 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
     val focus = LocalFocusManager.current
     var examples by remember { mutableStateOf(false) }
     val chat = store.kind == "chat"
-    val canSend = store.ready && !store.busy && store.active == null
+    val canSend = store.canSend
+    val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        store.photosGranted()
+    }
     val live = store.waiting
     Surface(Modifier.fillMaxWidth().padding(vertical = 12.dp), color = Color.White,
         shape = RoundedCornerShape(28.dp), shadowElevation = 6.dp) {
@@ -202,7 +218,7 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                 maxLines = 5, decorationBox = { field ->
                     Box {
                         if (store.input.isEmpty()) Text(when {
-                            chat && store.current != null -> "继续追问…"
+                            store.current != null -> "继续追问…"
                             chat -> "想问点什么？"
                             store.cloud -> "描述你想完成的事…"
                             else -> "整理清单，例如出行：订票、收拾行李"
@@ -233,7 +249,7 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                 IconButton({
                     focus.clearFocus()
                     if (live) store.active?.let { store.cancel(it.id) }
-                    else if (chat && !store.cloud) show(Panel.MODELS) else store.send()
+                    else store.send({ photos.launch(PhotoCount.permissions) }, { show(Panel.MODELS) })
                 }, enabled = live || canSend) {
                     Box(Modifier.size(38.dp).background(if (live || canSend) ink else Color(0xFFC7C9CF), CircleShape),
                         contentAlignment = Alignment.Center) { Glyph(if (live) "停止" else "发送", Color.White) }

@@ -101,7 +101,7 @@ private struct Turn: View {
     @ViewBuilder private var actions: some View {
         if job.active {
             if job.status == "review" {
-                Text("确认后保存到本机工作区").font(.footnote).foregroundStyle(.secondary)
+                Text(store.cloud ? "可直接输入修改意见，确认后保存到本机" : "确认后保存到本机").font(.footnote).foregroundStyle(.secondary)
             } else {
                 Text("仅保留已收到的预览。取消后可重新使用输入。").font(.subheadline).foregroundStyle(.secondary)
             }
@@ -115,12 +115,11 @@ private struct Turn: View {
                     .foregroundStyle(.secondary).accessibilityIdentifier("cancel")
             }.disabled(store.busy)
         } else {
-            let edit = job.status == "saved" && job.kind == .work
+            let edit = job.status == "saved" && job.kind == .work && !store.cloud && job.model.isEmpty
             HStack(spacing: 18) {
-                if job.kind == .work || job.status != "saved" {
+                if edit || job.status != "saved" {
                     Button(edit ? "基于清单继续修改" : "重新使用输入") {
                         store.input = edit ? job.text : job.goal
-                        if job.kind == .work { store.open(nil) }
                     }.disabled(store.active != nil || !store.input.isEmpty)
                 }
                 if store.sharing && job.status == "saved" {

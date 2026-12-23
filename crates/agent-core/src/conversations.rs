@@ -8,18 +8,19 @@ fn record(r: &Row<'_>) -> rusqlite::Result<Value> {
         "model": r.get::<_,String>("model")?, "status": r.get::<_,String>("status")?,
         "text": r.get::<_,String>("body")?, "created": r.get::<_,i64>("created_at")?,
         "failure": r.get::<_,Option<String>>("failure")?, "kind": r.get::<_,String>("kind")?,
+        "photoCount": r.get::<_,bool>("photo_count")?,
         "provider": r.get::<_,Option<String>>("provider")?
     }))
 }
 
-// 侧栏每个会话只取最新一轮，使用首问作标题，工作任务仍各占一项。
+// 侧栏每个会话只取最新一轮，使用首问作标题。
 pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
     let mut query = tx.prepare(
         "WITH recent AS (
-           SELECT coalesce(thread_id,id) AS thread, max(id) AS last_id
-           FROM tasks GROUP BY coalesce(thread_id,id) ORDER BY last_id DESC LIMIT 30
+           SELECT conversation AS thread, max(id) AS last_id
+           FROM tasks GROUP BY conversation ORDER BY last_id DESC LIMIT 30
          )
-         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,t.provider,
+         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,t.provider,t.photo_count,
                 coalesce(t.draft,t.artifact,t.preview,'') AS body, recent.thread, root.goal AS title
          FROM recent JOIN tasks t ON t.id=recent.last_id JOIN tasks root ON root.id=recent.thread
          ORDER BY t.id DESC",
@@ -31,9 +32,9 @@ pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
 // 历史展示与模型上下文分开分页，失败和取消仍可在本机查看。
 pub fn earlier(tx: &Transaction<'_>, thread: i64, before: i64) -> rusqlite::Result<Vec<Value>> {
     let mut query = tx.prepare(
-        "SELECT id,goal,model,status,created_at,failure,kind,provider,
-                coalesce(artifact,preview,'') AS body, coalesce(thread_id,id) AS thread, goal AS title
-         FROM tasks WHERE kind='chat' AND coalesce(thread_id,id)=? AND id<?
+        "SELECT id,goal,model,status,created_at,failure,kind,provider,photo_count,
+                coalesce(artifact,preview,'') AS body, conversation AS thread, goal AS title
+         FROM tasks WHERE conversation=? AND id<?
          ORDER BY id DESC LIMIT 30",
     )?;
     let mut rows = query
@@ -43,27 +44,51 @@ pub fn earlier(tx: &Transaction<'_>, thread: i64, before: i64) -> rusqlite::Resu
     Ok(rows)
 }
 
+pub fn valid_thread(tx: &Transaction<'_>, thread: i64, kind: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND conversation=id AND kind=?)",
+        (thread, kind),
+        |r| r.get(0),
+    )
+}
+
+// 仅在新一轮成功入库时替换当前待审稿，旧稿保留为只读预览，不能再审批。
+pub fn replace_review(
+    tx: &Transaction<'_>,
+    thread: Option<i64>,
+    replace: Option<i64>,
+) -> rusqlite::Result<bool> {
+    if let Some(id) = replace {
+        return Ok(tx.execute(
+            "UPDATE tasks SET preview=draft,draft=NULL,status='cancelled'
+             WHERE id=? AND conversation=? AND kind='work' AND status='review'",
+            (id, thread),
+        )? == 1);
+    }
+    Ok(true)
+}
+
 pub fn context(
     tx: &Transaction<'_>,
     thread: i64,
     provider: &str,
     model: &str,
 ) -> rusqlite::Result<Option<Vec<Value>>> {
-    // 旧版没有服务标识，仅允许原模型接续。后续以最近一次已绑定的服务为准。
+    // 只按联网轮次绑定服务，离线内容和本机相册统计永不参与云端上下文。
     let allowed = tx
         .query_row(
             "SELECT CASE WHEN provider IS NULL THEN model=? ELSE provider=? END
-         FROM tasks WHERE kind='chat' AND coalesce(thread_id,id)=? ORDER BY id DESC LIMIT 1",
+         FROM tasks WHERE conversation=? AND model<>'' ORDER BY id DESC LIMIT 1",
             (model, provider, thread),
             |r| r.get::<_, bool>(0),
         )
         .optional()?;
-    if allowed != Some(true) {
+    if allowed == Some(false) {
         return Ok(None);
     }
     let mut query = tx.prepare(
-        "SELECT goal,artifact FROM tasks WHERE kind='chat' AND coalesce(thread_id,id)=?
-         AND status='saved' ORDER BY id DESC LIMIT 12",
+        "SELECT goal,coalesce(artifact,draft) FROM tasks WHERE conversation=? AND model<>''
+         AND photo_count=0 AND status IN ('saved','review') ORDER BY id DESC LIMIT 12",
     )?;
     let mut rows = query.query([thread])?;
     let mut messages = Vec::new();

@@ -10,20 +10,23 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "dev.mobileagent"
+        applicationId = "dev.suyori"
         minSdk = 26
         targetSdk = 35
         // 仅打包有 Rust 核心的架构，避免 32 位设备安装后缺少动态库。
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 8
+        versionCode = 10
         versionName = "0.1.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustLibs"))
 }
 

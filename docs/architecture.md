@@ -2,7 +2,56 @@
 
 **SwiftUI 和 Compose 负责交互，Rust 在手机进程内负责消息和任务。** 普通问答只产生文本，工作清单经过审阅才成为成果。手机不需要常驻电脑、远程桌面或自建中转服务。
 
-## v1 调用路径
+## Android 工作会话（构建 9）
+
+**一个会话可以多次追问，一次发送也可以执行多步。** 侧栏按首问分组，模型与工具之间的往返不产生额外任务。普通回答直接显示，清单仍需用户确认保存。工具能做什么由手机上的执行器决定。系统权限与模型调用授权分开检查。
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant A as Android 工作区
+    participant R as Rust / SQLite
+    participant M as 已选模型
+    participant S as Android 系统
+    U->>A: 发送目标或追问
+    alt 明确的本机图片计数
+        A->>S: 按需发起系统照片授权
+        S-->>A: 异步返回全部、部分或拒绝
+        A->>S: 授权后后台同步查询 MediaStore 入库时间
+        S-->>A: 返回游标，原生按天汇总
+        A->>R: JNI 同步 photo_count
+        R-->>A: 事务提交后 ACK，原会话显示结果
+    else 已配置模型的工作请求
+        A->>R: JNI 同步 start，带会话 ID 和一次授权
+        R-->>A: 提交后返回本轮 ID、历史及工具定义
+        loop 最多 4 次推理
+            A->>M: 异步 HTTPS POST，首次目标或附工具回执
+            M-->>A: 完整 JSON
+            alt 原生工具提案
+                A->>A: 校验白名单、参数、调用 ID 和次数
+                A->>U: 在原对话展示操作及回传范围
+                U-->>A: 允许一次或拒绝
+                opt 允许
+                    A->>S: 需要时申请权限，再调用系统 API
+                    S-->>A: 数值、启动请求结果或失败
+                end
+            else 文本或清单
+                A->>R: JNI 同步 complete，结束循环
+                R-->>A: 事务提交后 ACK，回答或待审清单
+            end
+        end
+    end
+```
+
+设置页只报告已请求打开。Android 没有返回用户是否修改设置的回执。设备工具目前限于 Android。模拟器与真实服务的验证范围分别记录，不能用模拟模型结果推断真机权限或服务兼容性。
+
+### 参考实现与取舍
+
+- [Codex 的执行循环](https://openai.com/index/unrolling-the-codex-agent-loop/)、[App Server 协议](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)及[工具路由](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/router.rs)分别用于对照模型与工具交替、会话与轮次分离、工具分派。手机端复用项目已有 JNI 和 SQLite，不运行桌面 Codex 进程。
+- [Open-AutoGLM 的执行器](https://github.com/zai-org/Open-AutoGLM/blob/main/phone_agent/agent.py)和 [Mobilerun](https://github.com/droidrun/mobilerun)提供受限步数和设备适配的参考。当前使用 [Android 照片授权](https://developer.android.com/about/versions/14/changes/partial-photo-video-access)与[系统设置 Intent](https://developer.android.com/reference/android/provider/Settings)，不需要 ADB、截屏、无障碍服务或后台常驻。没有通用跨应用点击能力。扩展前需核对[无障碍服务的分发限制](https://support.google.com/googleplay/android-developer/answer/10964491)。
+- [OpenAI 函数调用](https://developers.openai.com/api/docs/guides/function-calling/)与 [DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/)使用不同回执格式。操作提案由 [DeviceAgent.kt](../apps/android/app/src/main/java/dev/mobileagent/DeviceAgent.kt) 校验，计数由 [PhotoCount.kt](../apps/android/app/src/main/java/dev/mobileagent/PhotoCount.kt) 执行。
+
+## v1 基础调用路径
 
 实线是进程内同步调用或用户动作，虚线是异步网络与回调。原生层在后台队列调用核心，界面等待结果。这里描述工程实现，实测范围见 README。
 
@@ -12,7 +61,7 @@ flowchart LR
   N -->|点击发送| G{仅本机或标准权限}
   G -->|离线清单或本次请求授权 · 同步 JSON v1 · C / JNI| R[Rust 消息与任务引擎]
   R -->|离线整理| V[工具参数校验]
-  R -->|聊天追问 · 按会话和服务商同步读取| D[(SQLite)]
+  R -->|会话追问 · 按会话和服务商同步读取| D[(SQLite)]
   D -->|最近完整问答 · 同步返回| R
   R -->|选择协议并生成请求体| H[原生网络层]
   H -. HTTPS POST .-> P[OpenAI 或 DeepSeek]
@@ -55,5 +104,5 @@ flowchart LR
 
 1. 在两端真机分别记录冷启动、首次打开工作区、连续 100 次离线任务的 p50/p95、峰值内存和包体积。区分桥接、SQLite、网络耗时，再决定是否缓存连接或改用类型化桥接。
 2. 当前已支持把旧清单放回输入框生成新草稿。下一条链路支持系统分享传入、展示差异和撤销。增加日历工具前验证拒绝授权、撤销权限及进程中断后的幂等性。系统分享面板弹出不能推断消息已送达。
-3. 再引入有步数、耗时和费用预算的多轮执行。Skills 仅声明指令与工具需求，MCP 连接按来源授权，扩展不得下载执行任意原生代码。
+3. 在现有调用次数限制外补充整轮耗时和费用预算。Skills 仅声明指令与工具需求，MCP 连接按来源授权，扩展不得下载执行任意原生代码。
 4. GitHub Actions 先跑测试与未签名模拟器构建、Android 调试构建和 Lint。后续发布单独审批带签名的 APK/AAB、TestFlight、校验和、版本清单和变更说明。更新入口按平台分流，发布与签名不属于普通 CI。

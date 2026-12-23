@@ -1,0 +1,4 @@
+<!-- 108 dp 图层中保留约 72 dp 原图，适应不同桌面遮罩。 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/suyori"
+    android:inset="16.67%" />
