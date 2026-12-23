@@ -7,7 +7,7 @@
 
 Suyori is a personal assistant for your phone. Ask follow-up questions in the same thread, check device data on Android, and work with a folder you choose through the system file picker. The native iOS and Android apps share a Rust core that runs on the phone. No desktop service is required.
 
-**0.1.0 · Source build 11 · Downloads below are for build 10**　iOS 17+ · Android 8.0+ · [Apache-2.0](LICENSE)
+**0.1.0 · Build 11 · Developer preview**　iOS 17+ · Android 8.0+ · [Apache-2.0](LICENSE)
 
 <p>
   <img src="docs/screenshots/ios-work.png" alt="iPhone work tab" width="23%">
@@ -20,7 +20,7 @@ Suyori is a personal assistant for your phone. Ask follow-up questions in the sa
 
 ### Android
 
-Download the **[Suyori 0.1.0 · Build 10 APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-android-debug.apk)**, or see the [release notes and checksums](https://github.com/RenardYu/Suyori/releases/tag/v0.1.0-preview.10). Use this debug-signed preview only on a trusted device.
+Download the **[Suyori 0.1.0 · Build 11 APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-android-debug.apk)**, or see the [release notes and checksums](https://github.com/RenardYu/Suyori/releases/tag/v0.1.0-preview.11). This APK can update build 10 installed from GitHub Releases in place. Use this debug-signed preview only on a trusted device.
 
 Suyori installs separately from Mobile Agent. Configure your model and permissions again. The app does not import conversations or keys from the old installation. Save any important records before uninstalling the old app.
 
@@ -36,7 +36,7 @@ The APK supports Android 8.0+ on `arm64-v8a` and `x86_64`. Different build envir
 
 ### iPhone
 
-The release includes an **[unsigned device IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-ios-unsigned.ipa)**, which requires your own Apple certificate and provisioning profile to sign and is **not directly installable**, and an **[Apple Silicon simulator ZIP](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-ios-simulator-arm64.zip)**. Extract the ZIP and run `xcrun simctl install booted MobileAgent.app`; it is not for physical iPhones. There is no TestFlight or App Store distribution. To build from the Xcode project: On a Mac with Xcode and Rust, run `rustup target add aarch64-apple-ios` from the repository root. Open [MobileAgent.xcodeproj](apps/ios/MobileAgent.xcodeproj), select the MobileAgent app target, and choose your Team under **Signing & Capabilities**. Change the bundle identifier if needed. Connect your iPhone, select it as the run destination, and run the app. See [native development notes](docs/development.md) for simulator and toolchain setup.
+The release includes an **[unsigned device IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-ios-unsigned.ipa)**, which requires your own Apple certificate and provisioning profile to sign and is **not directly installable**, and an **[Apple Silicon simulator ZIP](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-ios-simulator-arm64.zip)**. Extract the ZIP and run `xcrun simctl install booted MobileAgent.app`; it is not for physical iPhones. There is no TestFlight or App Store distribution. To build from the Xcode project: On a Mac with Xcode and Rust, run `rustup target add aarch64-apple-ios` from the repository root. Open [MobileAgent.xcodeproj](apps/ios/MobileAgent.xcodeproj), select the MobileAgent app target, and choose your Team under **Signing & Capabilities**. Change the bundle identifier if needed. Connect your iPhone, select it as the run destination, and run the app. See [native development notes](docs/development.md) for simulator and toolchain setup.
 
 ## Quick start
 
