@@ -1,0 +1,48 @@
+name: Mobile Agent
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/docker.sh core
+
+  android:
+    runs-on: ubuntu-latest
+    needs: core
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/docker.sh android
+      - name: Generate APK checksum
+        working-directory: target/docker/android
+        run: sha256sum app-debug.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          if-no-files-found: error
+          path: |
+            target/docker/android/app-debug.apk
+            target/docker/android/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-development
+          if-no-files-found: error
+          path: |
+            target/docker/android/app-debug-androidTest.apk
+            target/docker/android/app-debug.aab
+
+  ios:
+    runs-on: macos-latest
+    needs: core
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios-sim x86_64-apple-ios
+      - run: ./scripts/check.sh ios
