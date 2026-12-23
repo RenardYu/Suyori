@@ -1,6 +1,17 @@
 # 原生调试与构建边界
 
-日常测试和 Android 打包使用 [Docker 入口](../README.md#默认用-docker-构建)。构建上下文只包含共享核心、构建脚本、Android 源码和构建清单。宿主机的工作区数据库、调试密钥、SDK、Gradle 缓存及 iOS 工程均不参与镜像构建。SDK 许可由 BuildKit 临时挂载。
+## Docker 构建
+
+在仓库根目录运行与 [CI](../.github/workflows/ci.yml) 相同的命令。首次构建需要联网，之后复用 BuildKit 缓存。
+
+```bash
+./scripts/docker.sh core       # 格式检查、Clippy 和 Rust 测试
+./scripts/docker.sh android    # APK、AAB、Lint 和测试包编译
+```
+
+APK 位于 `target/docker/android/app-debug.apk`，支持 arm64-v8a 和 x86_64。Android 构建使用 linux/amd64。首次运行可在交互终端确认 SDK 许可，也可用 ANDROID_LICENSE_FILE 指定有效许可文件或复用 ANDROID_HOME 下的许可记录。
+
+构建上下文只包含共享核心、构建脚本、Android 源码和构建清单。宿主机的工作区数据库、调试密钥、SDK、Gradle 缓存及 iOS 工程均不参与镜像构建。SDK 许可由 BuildKit 临时挂载。
 
 ## iOS
 
@@ -10,6 +21,10 @@ Xcode 编译 SwiftUI，Rust 静态库需匹配目标 Apple SDK 与 CPU 架构。
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ./scripts/check.sh ios
 ```
+
+真机调试时打开 [Xcode 工程](../apps/ios/MobileAgent.xcodeproj)，在 MobileAgent 目标的 Signing & Capabilities 中选择 Team，连接并选中 iPhone 后运行。工程由 [project.yml](../apps/ios/project.yml) 和 XcodeGen 2.44.1 生成。
+
+在 Apple Silicon 上也可以解压[模拟器包](downloads.md)，启动 iOS 模拟器后运行 `xcrun simctl install booted MobileAgent.app`。
 
 界面测试会打开文件面板、操作权限和测试配置，建议用独立模拟器。测试使用随机临时凭据。iOS 通过注入模拟网络响应验证流式输出、追问和文件授权拒绝，Android 使用临时数据库和 JNI 验证消息请求。流式回放使用本地构造的帧，不访问真实服务。
 
@@ -37,10 +52,12 @@ adb shell am instrument -w -e folderTest Suyori11 dev.suyori.test/androidx.test.
 
 ### Android 版本检测与发布约定
 
-构建 10 起显示名为 Suyori。Android applicationId 和 iOS Bundle ID 使用 dev.suyori，独立安装，不导入旧应用数据。Android 内部 Kotlin 命名空间和 JNI 桥仍为 dev.mobileagent，iOS 工程名仍为 MobileAgent。仓库改名后直接使用 [RenardYu/Suyori](https://github.com/RenardYu/Suyori)，不依赖旧地址跳转。
+Android applicationId 和 iOS Bundle ID 使用 dev.suyori。Kotlin 命名空间和 JNI 桥为 dev.mobileagent，iOS 工程名为 MobileAgent。
+
+发布后核对 [GitHub Releases](https://github.com/RenardYu/Suyori/releases) 的实际附件，同步更新[中文首页](../README.md)、[英文首页](../README.en.md)和[历史版本下载](downloads.md)。最新构建放在清单首行，保留其余版本的下载链接。
 
 - [Updates.kt](../apps/android/app/src/main/java/dev/mobileagent/Updates.kt) 匿名 GET [最近 30 条发布](https://api.github.com/repos/RenardYu/Suyori/releases?per_page=30)。[GitHub 的 latest 接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)不包含预发布。过滤草稿、无安装包或与标签不匹配的版本，按最大正整数构建号判断是否更新。
-- 标签使用 `vX.Y.Z-preview.N` 或 `vX.Y.Z`，安装包使用 `suyori-X.Y.Z-N-android-debug.apk`，忽略旧版 Mobile Agent 安装包。N 必须与 APK 的 versionCode 相同，持续递增。发布前用 aapt 和 apksigner 核验包名、构建号和与上版证书的一致性。检测依赖文件名，安装由系统验证签名。
+- 标签使用 `vX.Y.Z-preview.N` 或 `vX.Y.Z`，安装包使用 `suyori-X.Y.Z-N-android-debug.apk`。N 必须与 APK 的 versionCode 相同，持续递增。发布前用 aapt 和 apksigner 核验包名、构建号和与上版证书的一致性。检测依赖文件名，安装由系统验证签名。
 - 版本请求不携带模型凭据或会话内容，禁用重定向，响应上限 1 MiB。仅缓存检查时间、标签、构建号与失败标志。手动检查不受 24 小时限制。跳转目标只从固定仓库和已校验的标签构造，不执行静默下载或安装。
 
 ## 应用图标
