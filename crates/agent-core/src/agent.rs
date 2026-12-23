@@ -3,24 +3,82 @@ use rusqlite::{params, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+// 范围只决定根目录。workspace 是当前对话的工作区，device 是 Android 共享存储。
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Workspace,
+    Device,
+}
+
+impl Scope {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Device => "device",
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum FileType {
+    Any,
+    Folder,
+    Audio,
+    Image,
+    Video,
+    Document,
+}
+
+impl FileType {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Folder => "folder",
+            Self::Audio => "audio",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Document => "document",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileName {
-    name: String,
+struct Target {
+    scope: Scope,
+    path: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextFile {
-    name: String,
+    scope: Scope,
+    path: String,
     content: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileSearch {
-    query: String,
+struct Moving {
+    scope: Scope,
+    path: String,
+    to: String,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSearch {
+    scope: Scope,
+    path: String,
+    query: String,
+    #[serde(rename = "type")]
+    kind: FileType,
+}
+
+// 文本工具的单次读写上限。宿主按同一数值校验。
+pub const TEXT_LIMIT: usize = 65536;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +87,7 @@ struct PhotoSearch {
     offset: u16,
 }
 
-// 文件操作只接受选定目录下的一个可见名称，不能提供路径、URI 或隐藏扩展名。
+// 路径中的每一段都必须是单个可见名称。
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -41,6 +99,26 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
+// 相对路径按 / 分段，每段都必须是可见名称。空串只在允许时表示范围根目录。
+fn valid_path(path: &str, root: bool) -> bool {
+    if path.is_empty() {
+        return root;
+    }
+    path.len() <= 1024 && path.split('/').count() <= 32 && path.split('/').all(valid_name)
+}
+
+// 搜索词是名称片段，允许以扩展名开头，但不能包含路径或控制字符。
+fn valid_query(query: &str) -> bool {
+    query.is_empty()
+        || (query.len() <= 255
+            && !query.starts_with("..")
+            && valid_name(query.strip_prefix('.').unwrap_or(query)))
+}
+
+fn valid_text(content: &str) -> bool {
+    content.len() <= TEXT_LIMIT && !content.contains('\0')
+}
+
 // 两端共用同一套调用解析。只产生提案，权限和实际操作留在宿主。
 pub fn inspect(api: &str, response: &Value) -> Option<Value> {
     if !matches!(api, "chat" | "responses") || !response["error"].is_null() {
@@ -48,9 +126,6 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
     }
     if reply(api, response).is_some() {
         return Some(json!({"done":true}));
-    }
-    if Question::parse(api, response).is_some() {
-        return Some(json!({"done":true,"question":true}));
     }
     let (call, id, items) = if api == "responses" {
         if response["status"] != "completed" || !response["incomplete_details"].is_null() {
@@ -100,6 +175,9 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
     if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
         return None;
     }
+    if Question::parse(api, response).is_some() {
+        return Some(json!({"done":true,"question":true,"callId":id}));
+    }
     let name = call["name"].as_str()?;
     let raw = call["arguments"].as_str()?;
     let args = match name {
@@ -112,37 +190,64 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
         }
         "search_files" => {
             let search: FileSearch = serde_json::from_str(raw).ok()?;
-            // 允许以扩展名搜索，但不能提交路径或控制字符。
-            if !search.query.is_empty()
-                && (search.query.len() > 255
-                    || search.query.starts_with("..")
-                    || !valid_name(search.query.strip_prefix('.').unwrap_or(&search.query)))
+            if !valid_path(&search.path, true) || !valid_query(&search.query) {
+                return None;
+            }
+            json!({"scope":search.scope.id(),"path":search.path,"query":search.query,"type":search.kind.id()})
+        }
+        "list_files" => {
+            let target: Target = serde_json::from_str(raw).ok()?;
+            if !valid_path(&target.path, true) {
+                return None;
+            }
+            json!({"scope":target.scope.id(),"path":target.path})
+        }
+        "read_text_file" | "delete_file" | "make_folder" => {
+            let target: Target = serde_json::from_str(raw).ok()?;
+            if !valid_path(&target.path, false) {
+                return None;
+            }
+            json!({"scope":target.scope.id(),"path":target.path})
+        }
+        "move_file" => {
+            let item: Moving = serde_json::from_str(raw).ok()?;
+            // 不能原地移动，也不能把文件夹移进自身。
+            if !valid_path(&item.path, false)
+                || !valid_path(&item.to, false)
+                || item.path == item.to
+                || item.to.starts_with(&format!("{}/", item.path))
             {
                 return None;
             }
-            json!({"query":search.query})
-        }
-        "list_files" if serde_json::from_str::<Value>(raw).ok()? == json!({}) => json!({}),
-        "read_text_file" | "move_file" | "delete_file" => {
-            let file: FileName = serde_json::from_str(raw).ok()?;
-            if !valid_name(&file.name) {
-                return None;
-            }
-            json!({"name":file.name})
+            json!({"scope":item.scope.id(),"path":item.path,"to":item.to})
         }
         "create_text_file" | "overwrite_text_file" => {
             let file: TextFile = serde_json::from_str(raw).ok()?;
-            if !valid_name(&file.name)
-                || (name == "create_text_file" && !file.name.to_ascii_lowercase().ends_with(".txt"))
-                || file.content.len() > 32768
-                || file.content.contains('\0')
-            {
+            if !valid_path(&file.path, false) || !valid_text(&file.content) {
                 return None;
             }
-            json!({"name":file.name,"content":file.content})
+            json!({"scope":file.scope.id(),"path":file.path,"content":file.content})
         }
         "count_images" | "open_settings" | "device_status" if raw.len() <= 256 => {
-            serde_json::from_str(raw).ok()?
+            let args: Value = serde_json::from_str(raw).ok()?;
+            if args.as_object()?.len() != 1 {
+                return None;
+            }
+            match name {
+                "count_images" if (1..=31).contains(&args["days"].as_u64()?) => args,
+                "device_status" if matches!(args["metric"].as_str()?, "battery" | "storage") => {
+                    args
+                }
+                "open_settings"
+                    if matches!(
+                        args["page"].as_str()?,
+                        "wifi" | "bluetooth" | "storage" | "app"
+                    ) =>
+                {
+                    args
+                }
+                _ => return None,
+            }
         }
         _ => return None,
     };

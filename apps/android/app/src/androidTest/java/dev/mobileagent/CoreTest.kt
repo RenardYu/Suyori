@@ -129,7 +129,7 @@ class AccessTest {
         try {
             for (mode in AccessMode.entries) {
                 val provider = Provider.OPENAI
-                assertFalse(mode.allows(DeviceAction.Delete("a")))
+                assertFalse(mode.allows(DeviceAction.Delete(Scope.WORKSPACE, "a")))
                 for (kind in listOf("chat", "work")) {
                     val cmd = Submission(kind, "测试", provider, "example").command()
                     assertEquals("once", cmd.getString("grant"))
@@ -151,12 +151,23 @@ class AccessTest {
     @Test
     fun approvalsOnlyCoverTheChosenActions() {
         for (mode in AccessMode.entries) {
-            assertEquals(mode != AccessMode.ASK, mode.allows(DeviceAction.ListFiles))
-            assertEquals(mode == AccessMode.FULL, mode.allows(DeviceAction.ReadFile("a.txt")))
-            assertEquals(mode == AccessMode.FULL, mode.allows(DeviceAction.CreateFile("a.txt","b")))
-            assertFalse(mode.allows(DeviceAction.Move("a.txt")))
-            assertFalse(mode.allows(DeviceAction.Overwrite("a.txt","b")))
+            val full = mode == AccessMode.FULL
+            for (scope in Scope.entries) {
+                val browse = full || (mode == AccessMode.ASSISTED && scope == Scope.WORKSPACE)
+                assertEquals(browse, mode.allows(DeviceAction.ListFiles(scope, "")))
+                assertEquals(browse, mode.allows(DeviceAction.FindFiles(scope, "", "", FileKind.ANY)))
+                assertEquals(full, mode.allows(DeviceAction.ReadFile(scope, "a")))
+                assertEquals(full, mode.allows(DeviceAction.CreateFile(scope, "a", "b")))
+                assertEquals(full, mode.allows(DeviceAction.MakeFolder(scope, "a")))
+                assertEquals(full, mode.allows(DeviceAction.Move(scope, "a", "b")))
+                assertFalse(mode.allows(DeviceAction.Overwrite(scope, "a", "b")))
+                assertFalse(mode.allows(DeviceAction.Delete(scope, "a")))
+            }
+            assertEquals(full, mode.allows(DeviceAction.FindPhotos(1, 0)))
             assertFalse(mode.allows(DeviceAction.Images(1)))
+            assertFalse(mode.allows(DeviceAction.Battery))
+            assertFalse(mode.allows(DeviceAction.Storage))
+            DeviceAction.Page.entries.forEach { assertFalse(mode.allows(DeviceAction.Open(it))) }
         }
     }
 

@@ -1,6 +1,8 @@
 package dev.mobileagent
 
 import android.content.Intent
+import java.io.File
+import java.nio.file.Files
 import androidx.activity.compose.setContent
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.LocalDate
@@ -22,8 +24,6 @@ class SearchTest {
         assertEquals("2025-12-31", period.label)
         for (mode in AccessMode.entries) {
             assertEquals(mode == AccessMode.FULL, mode.allows(photos))
-            assertEquals(mode == AccessMode.FULL, mode.allows(DeviceAction.FindFiles(".txt")))
-            assertFalse(mode.allows(DeviceAction.Delete("a.txt")))
         }
         for (goal in listOf("看看今天的照片", "查找最近三天的图片", "帮我删除今天的照片", "整理今天新增的照片")) {
             assertFalse(PhotoCount.matches(goal, null))
@@ -33,31 +33,31 @@ class SearchTest {
             JSONObject("""{"days":1,"offset":0,"delete":true}""")) }.isFailure)
     }
 
-    @Test fun searchOnlyDeletesReviewedUnchangedItem() = runBlocking {
-        val resolver = context.contentResolver
-        val folder = LocalFolder.default(context)
-        val key = UUID.randomUUID().toString()
-        val name = "$key.txt"
-        val delete = DeviceAction.Delete(name)
-        assertEquals("created", folder.create(resolver, DeviceAction.CreateFile(name, "旧")))
+    @Test fun privateRootSkipsLinksAndHiddenEntries() = runBlocking {
+        val dir = Files.createTempDirectory(context.cacheDir.toPath(), "agent").toFile()
         try {
-            val hits = folder.findFiles(resolver, key.uppercase())
-            val prompt = ToolPrompt(DeviceAction.FindFiles(key), Provider.OPENAI, hits)
-            assertEquals(1, hits.size)
-            assertEquals(name, hits.items.single().entry.name)
-            prompt.choose(setOf(2))
-            assertFalse(prompt.answer.isCompleted)
-            prompt.choose(setOf(0))
-            prompt.choose(emptySet())
-            assertTrue(prompt.answer.await())
-            assertEquals(setOf(0), prompt.selected)
-            assertEquals("旧", folder.read(resolver, name))
-            val overwrite = DeviceAction.Overwrite(name, "新内容")
-            assertEquals("overwritten", folder.change(resolver, overwrite, folder.review(resolver, overwrite), null))
-            assertEquals("changed", folder.change(resolver, delete, hits.items.single(), null))
-            assertEquals("新内容", folder.read(resolver, name))
+            val root = FileRoot(context, dir, "测试", shared = false)
+            File(dir, ".hidden").writeText("隐藏")
+            File(dir, "bad:name").writeText("不能寻址")
+            Files.createSymbolicLink(File(dir, "link").toPath(), dir.toPath())
+            assertEquals(0, root.list("").getJSONArray("entries").length())
+            assertEquals(0, root.search("", "", FileKind.ANY).getJSONArray("matches").length())
+            assertFileError("unsupported") { root.read("link/name") }
+            Files.delete(File(dir, "link").toPath())
+            exerciseRoot(root) { path, bytes -> File(dir, path).writeBytes(bytes) }
+            root.mkdir("hidden")
+            File(dir, "hidden/.keep").writeText("保留")
+            assertFileError("not_empty") { root.snapshot("hidden", false) }
+            repeat(201) { File(dir, "item$it.md").createNewFile() }
+            val list = root.list("")
+            assertTrue(list.getBoolean("truncated"))
+            assertEquals(200, list.getJSONArray("entries").length())
+            val result = root.search("", "item", FileKind.DOCUMENT)
+            assertTrue(result.getBoolean("truncated"))
+            assertEquals(100, result.getJSONArray("matches").length())
         } finally {
-            assertEquals("deleted", folder.change(resolver, delete, folder.review(resolver, delete), null))
+            Files.deleteIfExists(File(dir, "link").toPath())
+            dir.deleteRecursively()
         }
     }
 
@@ -142,4 +142,55 @@ class SearchTest {
             }
         }
     }
+}
+
+private inline fun assertFileError(code: String, block: () -> Unit) {
+    val failure = runCatching(block).exceptionOrNull()
+    assertEquals(failure.toString(), code, (failure as? FileError)?.code)
+}
+
+// 两种根目录共用同一组协议断言，仅在新建的测试目录内操作。
+internal suspend fun exerciseRoot(root: AgentRoot, write: (String, ByteArray) -> Unit) {
+    fun remove(path: String) = assertEquals("deleted", root.delete(root.snapshot(path, false)).getString("status"))
+    val file = "notes/todo.txt"
+    assertEquals("folder_created", root.mkdir("notes").getString("status"))
+    assertEquals("created", root.create(file, "初稿").getString("status"))
+    assertEquals("exists", root.create(file, "重复").getString("error"))
+    assertEquals("初稿", root.read(file).getString("text"))
+    assertFileError("unsupported") { root.list(file) }
+    assertFileError("unsupported") { root.read("notes") }
+    assertFileError("not_found") { root.read("missing.txt") }
+    assertFileError("not_empty") { root.snapshot("notes", false) }
+    assertFileError("invalid") { root.run(DeviceAction.Move(Scope.WORKSPACE, "notes", "notes/sub"), null) }
+    val entry = root.list("notes").getJSONArray("entries").getJSONObject(0)
+    assertEquals("todo.txt", entry.getString("name"))
+    assertTrue(entry.getString("modified").matches(Regex("""[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}""")))
+    val found = root.search("", "TODO", FileKind.DOCUMENT)
+    assertEquals("files", found.getString("source"))
+    assertEquals(file, found.getJSONArray("matches").getJSONObject(0).getString("path"))
+    assertEquals(0, root.search("", "todo", FileKind.AUDIO).getJSONArray("matches").length())
+    assertEquals(1, root.search("", "", FileKind.FOLDER).getJSONArray("matches").length())
+    val old = root.snapshot(file, true)
+    val stale = root.snapshot(file, false)
+    assertEquals("overwritten", root.overwrite(old, "短").getString("status"))
+    assertEquals("changed", root.overwrite(old, "重写").getString("error"))
+    assertEquals("changed", root.delete(stale).getString("error"))
+    assertEquals("短", root.read(file).getString("text"))
+    root.create("todo.txt", "保留")
+    assertEquals("exists", root.move(file, "todo.txt").getString("error"))
+    assertEquals("保留", root.read("todo.txt").getString("text"))
+    remove("todo.txt")
+    val moved = root.move(file, "todo.txt")
+    assertEquals("moved", moved.getString("status"))
+    assertEquals("todo.txt", moved.getString("to"))
+    remove("notes")
+    val prefix = "x".repeat(65535)
+    write("todo.txt", (prefix + "你").toByteArray())
+    val read = root.read("todo.txt")
+    assertEquals(prefix, read.getString("text"))
+    assertTrue(read.getBoolean("truncated"))
+    assertEquals(65538, read.getInt("size"))
+    write("todo.txt", byteArrayOf(0))
+    assertFileError("not_text") { root.read("todo.txt") }
+    remove("todo.txt")
 }

@@ -1,59 +1,18 @@
 package dev.mobileagent
 
-import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.os.Build
-import android.provider.DocumentsContract.Document
 import android.provider.MediaStore
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 
+// 文件查找改为模型可读的工具回执，这里只保留相册的本机勾选结果。
 internal sealed class SearchHits(val size: Int, val partial: Boolean) {
-    class Files(val items: List<FileReview>, val root: LocalFolder, partial: Boolean) : SearchHits(items.size, partial)
     class Photos(val items: List<PhotoItem>, val period: PhotoPeriod, val limited: Boolean, val more: Boolean) :
         SearchHits(items.size, limited || more)
-}
-
-internal val FileReview.canDelete get() = entry.flags and Document.FLAG_SUPPORTS_DELETE != 0
-internal val LocalFolder.location: String get() = parent?.let { it.location + " / " + title } ?: title
-
-// 只遍历用户选定的树，限制提供方访问次数，避免循环目录或超大云盘阻塞对话。
-internal suspend fun LocalFolder.findFiles(resolver: ContentResolver, query: String): SearchHits.Files {
-    val queue = ArrayDeque<LocalFolder>()
-    queue.add(this)
-    val seen = mutableSetOf(uri)
-    val matches = mutableListOf<FileReview>()
-    var budget = 5000
-    var seenFolders = 1
-    var partial = false
-    val invalid = Regex("""[/\\:\p{Cc}\u202a-\u202e\u2066-\u2069]""")
-    while (queue.isNotEmpty()) {
-        currentCoroutineContext().ensureActive()
-        val folder = queue.removeFirst()
-        val children = try { folder.children(resolver, budget + 1) }
-        catch (e: Exception) {
-            if (folder == this) throw e
-            partial = true
-            continue
-        }
-        for (entry in children) {
-            if (budget-- == 0) return SearchHits.Files(matches, this, true)
-            if (entry.name.isBlank() || entry.name != entry.name.trim() || entry.name.toByteArray().size > 255 ||
-                invalid.containsMatchIn(entry.name) || !seen.add(entry.uri)) continue
-            if (entry.directory) {
-                if (seenFolders++ < 128) queue.add(LocalFolder(entry.uri, entry.name, folder)) else partial = true
-            } else if (entry.name.contains(query, ignoreCase = true)) {
-                if (matches.size == 100) return SearchHits.Files(matches, this, true)
-                matches.add(FileReview(folder, entry, null))
-            }
-        }
-    }
-    return SearchHits.Files(matches, this, partial)
 }
 
 internal data class PhotoPeriod(val start: LocalDate, val end: LocalDate, val zone: ZoneId) {

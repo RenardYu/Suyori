@@ -27,7 +27,7 @@ struct FilesView: View {
                     FolderPicker(store: store)
                     if !store.folder.isDefault { Button("恢复默认") { store.resetFolder() } }
                 } footer: {
-                    Text(store.folder.isDefault ? "这里只显示 Suyori 保存的文件。查找手机文件可选择文件夹，查找相册照片可直接在对话里说。" :
+                    Text(store.folder.isDefault ? "Suyori 的私有工作区，模型可在这里查找、读取和整理文件。处理手机里的其他文件请选择所在文件夹，查找相册照片可直接在对话里说。" :
                          "此文件夹仅用于这段对话，重启后恢复默认工作区。")
                 }
                 if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
@@ -79,7 +79,7 @@ private struct TextPreview: View {
                 do {
                     let content = try await Task.detached { try folder.read(name) }.value
                     text = content.isEmpty ? "空文件" : content
-                } catch { text = "只能预览 32 KiB 以内的 UTF-8 文本，请检查文件和权限。" }
+                } catch { text = "只能预览 64 KiB 以内的 UTF-8 文本，请检查文件和权限。" }
             }
     }
 }
@@ -87,26 +87,17 @@ private struct TextPreview: View {
 struct FileApproval: View {
     @ObservedObject var store: Workspace
     let prompt: FilePrompt
-    @State private var review: LocalFolder.Review?
-    @State private var destination: LocalFolder?
-    @State private var picking = false
-    @State private var error: String?
-
-    @State private var allowedFolder: LocalFolder?
 
     private var accept: String {
         switch prompt.action {
-        case .list: "发送列表"
+        case .list, .search: "发送结果"
         case .read: "发送正文"
         case .create: "新建文件"
-        case .move: "移到这里"
-        case .delete: "确认删除"
+        case .folder: "新建文件夹"
+        case .move: "确认移动"
         case .overwrite: "覆盖文件"
+        case .delete: "确认删除"
         }
-    }
-    private var ready: Bool {
-        (!prompt.action.existing || (review != nil && review?.source == store.folder)) &&
-        (prompt.action != .move || destination != nil)
     }
 
     private func preview(_ text: String) -> some View {
@@ -115,76 +106,52 @@ struct FileApproval: View {
             .background(mist, in: .rect(cornerRadius: 10))
     }
 
-    var body: some View {
-        if prompt.action == .delete && store.mode != .full && allowedFolder != store.folder {
-            Text("允许查找「" + prompt.name + "」？").font(.headline)
-            Text("仅在「" + store.folder.title + "」中查找，删除前会再问你。").font(.footnote)
-            HStack {
-                Button("允许查找") { allowedFolder = store.folder }.buttonStyle(.borderedProminent)
-                Button("不查找") { store.resolve(prompt, allow: false) }
-                FolderPicker(store: store)
-            }.font(.subheadline)
-        } else { confirmation }
+    private func line(_ title: String, _ value: String) -> some View {
+        Text(title + "  " + value).font(.footnote).textSelection(.enabled)
     }
 
-    private var confirmation: some View {
+    // 根目录在调用开始时固定，确认内容只展示这次调用的目标，不提供更换文件夹。
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(prompt.label + "？").font(.headline)
-            Text("工作区  " + store.folder.title).font(.footnote).foregroundStyle(.secondary)
-            if prompt.action.existing && review == nil {
-                Text(error ?? "正在核对文件…").font(.footnote)
-            }
+            Text("工作区  " + prompt.folder.location).font(.footnote).foregroundStyle(.secondary)
             switch prompt.action {
+            case .list, .search, .read:
+                if !prompt.path.isEmpty { line("位置", prompt.path) }
+                Text("将" + (prompt.action == .read ? "文件正文（最多 64 KiB）" : "名称、大小和修改时间") +
+                     "发送给 " + prompt.provider.label + " 继续处理。").font(.footnote)
             case .create:
+                line("新建", prompt.path)
                 preview(prompt.content)
                 Text("只新建文件，不覆盖同名文件。").font(.footnote)
+            case .folder:
+                line("新建", prompt.path)
+                Text("上级文件夹必须已存在。").font(.footnote)
             case .overwrite:
-                if let original = review?.original {
+                line("覆盖", prompt.path)
+                if let original = prompt.review?.original {
                     Text("原文（仅本机预览）").font(.footnote)
                     preview(String(decoding: original, as: UTF8.self))
                 }
                 Text("覆盖后").font(.footnote)
                 preview(prompt.content)
-            case .delete:
-                Text("删除后可能无法恢复。").font(.footnote).foregroundStyle(.red)
             case .move:
-                if review != nil {
-                    Button(destination.map { "移至  " + $0.title + "  ›" } ?? "选择目标文件夹") { picking = true }
-                        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-                            if case .success(let url) = result { destination = LocalFolder(root: url) }
-                            else { store.error = "无法访问目标文件夹" }
-                        }
-                    Text("保留原文件名，遇到同名文件会停止。").font(.footnote)
-                }
-            case .list, .read:
-                Text("将" + (prompt.action == .read ? "文件正文" : "最多 100 项名称及类型") +
-                     "发送给 " + prompt.provider.label + " 继续回答。").font(.footnote)
+                line("从", prompt.path)
+                line("到", prompt.to)
+                Text("遇到同名项目会停止，不会覆盖。").font(.footnote)
+            case .delete:
+                line("删除", prompt.path)
+                Text(prompt.review?.directory == true ? "将删除这个空文件夹，可能无法恢复。" : "删除后可能无法恢复。")
+                    .font(.footnote).foregroundStyle(.red)
             }
             HStack(spacing: 14) {
-                Button(accept) { store.resolve(prompt, allow: true, review: review, destination: destination) }
-                    .buttonStyle(.borderedProminent).disabled(!ready)
+                Button(accept) { store.resolve(prompt, allow: true) }
+                    .buttonStyle(.borderedProminent)
                     .tint(prompt.action == .delete || prompt.action == .overwrite ? .red : accent)
                 Button(prompt.action.writes ? "不" + prompt.action.verb : "不发送") {
                     store.resolve(prompt, allow: false)
                 }.foregroundStyle(.secondary)
-                FolderPicker(store: store)
             }.font(.subheadline)
-        }
-        .task(id: store.folder) {
-            review = nil
-            destination = nil
-            error = nil
-            guard prompt.action.existing else { return }
-            let folder = store.folder
-            do {
-                let snapshot = try await Task.detached { try folder.review(prompt) }.value
-                if !Task.isCancelled { review = snapshot }
-            } catch {
-                if !Task.isCancelled {
-                    self.error = prompt.action == .overwrite ? "请检查文件名和权限。仅支持 32 KiB 以内的 UTF-8 文本。" :
-                        "没有找到可操作的文件，请检查文件夹和权限。"
-                }
-            }
         }
     }
 }

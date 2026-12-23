@@ -5,69 +5,22 @@ struct SearchMenu: View {
     @ObservedObject var store: Workspace
     let request: SearchPrompt
     @State private var selected = Set<Int>()
-    @State private var file: Int?
 
     var body: some View {
         if let hits = request.hits {
-            if request.action.photos { photos(hits) }
-            else { files(hits) }
+            photos(hits)
         } else {
             Text("允许" + request.action.label + "？").font(.headline)
-            Text(request.action.photos ? "按创建日期 · " + request.action.dates :
-                    store.folder.title + "及其子文件夹").font(.subheadline)
+            Text("按创建日期 · " + request.action.dates).font(.subheadline)
             Text("结果只在本机显示，删除前会再问你。").font(.footnote).foregroundStyle(.secondary)
             HStack {
                 Button("允许查找") { store.resolveSearch(request, allow: true) }.buttonStyle(.borderedProminent)
                 Button("不查找") { dismiss() }
-                if !request.action.photos { FolderPicker(store: store) }
             }.font(.subheadline)
         }
     }
 
     private func dismiss() { store.resolveSearch(request, allow: false) }
-
-    @ViewBuilder private func files(_ hits: SearchHits) -> some View {
-        if let index = file {
-            let item = hits.files[index]
-            Text("删除「" + item.name + "」？").font(.headline)
-            Text(item.source.location).font(.footnote)
-            Text("此操作可能无法恢复。").font(.footnote).foregroundStyle(.red)
-            HStack {
-                Button("确认删除", role: .destructive) {
-                    store.resolveSearch(request, allow: true, selected: [index])
-                }.buttonStyle(.borderedProminent)
-                Button("返回") { file = nil }
-                Button("不删除") { dismiss() }
-            }
-        } else {
-            Text(hits.count == 0 ? "在「" + request.folder.title + "」中没找到匹配文件" :
-                    "找到 \(hits.count) 个文件" + (hits.partial ? " · 部分结果" : "")).font(.headline)
-            if request.folder.isDefault {
-                Text("要找手机里的其他文件，请选择所在文件夹。").font(.footnote).foregroundStyle(.secondary)
-            }
-            if !hits.files.isEmpty {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(hits.files.indices, id: \.self) { index in
-                            let item = hits.files[index]
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(item.name).font(.subheadline)
-                                    Text(item.source.location).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("删除…") { file = index }
-                            }
-                        }
-                    }
-                }.frame(maxHeight: 158).fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                FolderPicker(store: store)
-                Button("完成") { dismiss() }
-            }
-        }
-    }
 
     @ViewBuilder private func photos(_ hits: SearchHits) -> some View {
         let available = Set(hits.photos.indices.filter { hits.photos[$0].canPerform(.delete) })

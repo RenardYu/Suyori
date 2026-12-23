@@ -598,6 +598,7 @@ fn question_is_a_finished_turn_with_choices_and_custom_reply() {
         let body = &db.run(start.clone())["request"];
         assert!(!body.to_string().contains("save_checklist"));
         assert!(!body.to_string().contains("device_status"));
+        assert!(!body.to_string().contains(r#""device""#));
         assert_eq!(body["tool_choice"], "auto");
         let args = json!({"question":"按什么比较？","options":["文件名","正文"]}).to_string();
         let response = if model == "gpt-6" {
@@ -625,47 +626,63 @@ fn question_is_a_finished_turn_with_choices_and_custom_reply() {
 }
 
 #[test]
-fn file_calls_are_scoped_and_writes_have_a_single_receipt() {
+fn file_paths_are_relative_scoped_and_validated() {
     let db = Workspace::new();
     let inspect = |name: &str, args: Value| {
         db.run(json!({"op":"inspect","api":"responses","response":{
         "status":"completed","output":[{"type":"function_call","call_id":"x","name":name,"arguments":args.to_string()}]}}))
     };
-    for name in [
+    for path in [
+        "",
+        "/a.txt",
         ".env",
         "../a.txt",
-        "sub/a.txt",
+        "a/../b.txt",
+        "a//b.txt",
+        "a/",
+        "sub/.git/config",
         "file:a.txt",
         "a\\b.txt",
         "a\u{202e}.txt",
-        "a.pdf",
         "b.txt ",
     ] {
+        let args = json!({"scope":"workspace","path":path,"content":"文字"});
         assert!(
-            inspect("create_text_file", json!({"name":name,"content":"文字"}))["error"].is_string()
+            inspect("create_text_file", args)["error"].is_string(),
+            "{path}"
         );
     }
+    let deep = vec!["a"; 33].join("/");
+    assert!(inspect("list_files", json!({"scope":"device","path":deep}))["error"].is_string());
     assert!(inspect(
         "ask_user",
         json!({"question":"类型？","options":["一"," 一 "]})
     )["error"]
         .is_string());
-    assert!(inspect("list_files", json!({"path":"/"}))["error"].is_string());
-    assert!(
-        inspect("read_text_file", json!({"name":"a.txt","approved":true}))["error"].is_string()
-    );
+    for args in [
+        json!({"path":"/"}),
+        json!({"scope":"root","path":""}),
+        json!({"scope":"workspace"}),
+        json!({"scope":"workspace","path":"","recursive":true}),
+    ] {
+        assert!(inspect("list_files", args)["error"].is_string());
+    }
+    let root = json!({"scope":"device","path":""});
+    assert_eq!(inspect("list_files", root.clone())["args"], root);
+    assert!(inspect("read_text_file", root)["error"].is_string());
     assert!(inspect(
-        "create_text_file",
-        json!({"name":"a.txt","content":"x".repeat(32769)})
+        "read_text_file",
+        json!({"scope":"workspace","path":"a.txt","approved":true})
     )["error"]
         .is_string());
-    assert_eq!(
-        inspect(
-            "create_text_file",
-            json!({"name":"日记.txt","content":"好"})
-        )["args"]["content"],
-        "好"
-    );
+    assert!(inspect(
+        "create_text_file",
+        json!({"scope":"workspace","path":"a.txt","content":"x".repeat(65537)})
+    )["error"]
+        .is_string());
+    let nested = json!({"scope":"workspace","path":"笔记/2026/日记.md","content":"好"});
+    assert_eq!(inspect("create_text_file", nested.clone())["args"], nested);
+    // 旧版 file_result 仍可结束本轮，供升级前的宿主使用。
     db.run(json!({"op":"start","grant":"once","agent":true,"goal":"新建文件","model":"example"}));
     let ack = json!({"op":"file_result","id":1,"name":"日记.txt","status":"created"});
     assert!(db.run(ack.clone())["tasks"][0]["text"]
@@ -676,20 +693,24 @@ fn file_calls_are_scoped_and_writes_have_a_single_receipt() {
 }
 
 #[test]
-fn file_changes_require_one_visible_name_and_end_the_turn() {
+fn file_changes_take_one_target_and_platform_scopes() {
     let db = Workspace::new();
     let inspect = |tool: &str, args: Value| {
         db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls",
         "message":{"tool_calls":[{"type":"function","id":"file","function":{"name":tool,"arguments":args.to_string()}}]}}]}}))
     };
-    for (tool, status, verb) in [
-        ("delete_file", "deleted", "已删除"),
-        ("move_file", "moved", "移到"),
-        ("overwrite_text_file", "overwritten", "已覆盖"),
+    for tool in [
+        "delete_file",
+        "move_file",
+        "overwrite_text_file",
+        "make_folder",
     ] {
-        let mut args = json!({"name":"笔记.md"});
+        let mut args = json!({"scope":"device","path":"Music/笔记.md"});
         if tool == "overwrite_text_file" {
             args["content"] = json!("改好");
+        }
+        if tool == "move_file" {
+            args["to"] = json!("Documents/笔记.md");
         }
         assert_eq!(inspect(tool, args.clone())["args"], args);
         for bad in [
@@ -697,36 +718,35 @@ fn file_changes_require_one_visible_name_and_end_the_turn() {
             "..",
             "../笔记.md",
             ".env",
-            "a/b",
+            "/a",
             "a\\b",
             "注\u{202e}意",
             "x\n",
         ] {
             let mut invalid = args.clone();
-            invalid["name"] = json!(bad);
+            invalid["path"] = json!(bad);
             assert!(inspect(tool, invalid)["error"].is_string());
         }
-        for key in ["destination", "path", "approved", "recursive"] {
+        for key in ["name", "destination", "approved", "recursive"] {
             let mut extra = args.clone();
             extra[key] = json!("yes");
             assert!(inspect(tool, extra)["error"].is_string());
         }
         for platform in ["android", "ios"] {
             let start=db.run(json!({"op":"start","grant":"once","agent":true,"platform":platform,"goal":"文件","model":"example"}));
-            assert!(start["request"]["tools"].to_string().contains(tool));
-            let ack = json!({"op":"file_result","id":start["tasks"][0]["id"],"name":"笔记.md","status":status});
-            let reply = db.run(ack.clone());
-            assert_eq!(reply["tasks"][0]["status"], "saved");
-            assert!(reply["tasks"][0]["text"].as_str().unwrap().contains(verb));
-            assert!(reply["request"].is_null());
-            assert!(db.run(ack)["error"].is_string());
+            let tools = start["request"]["tools"].to_string();
+            assert!(tools.contains(tool));
+            assert_eq!(tools.contains("\"device\""), platform == "android");
+            db.run(json!({"op":"cancel","id":start["tasks"][0]["id"]}));
         }
     }
-    for content in ["好".repeat(11000), "x\0".to_string()] {
-        assert!(
-            inspect("overwrite_text_file", json!({"name":"x","content":content}))["error"]
-                .is_string()
-        );
+    for to in ["Music/笔记.md", "Music/笔记.md/子项", ""] {
+        let args = json!({"scope":"workspace","path":"Music/笔记.md","to":to});
+        assert!(inspect("move_file", args)["error"].is_string());
+    }
+    for content in ["好".repeat(22000), "x\0".to_string()] {
+        let args = json!({"scope":"workspace","path":"x","content":content});
+        assert!(inspect("overwrite_text_file", args)["error"].is_string());
     }
     for status in [
         "denied",
@@ -751,6 +771,19 @@ fn file_changes_require_one_visible_name_and_end_the_turn() {
 }
 
 #[test]
+fn agent_activity_allows_one_line_per_step() {
+    let db = Workspace::new();
+    db.run(json!({"op":"start","agent":true,"model":"example","goal":"整理音乐","grant":"once"}));
+    for index in 0..=16 {
+        let line =
+            json!({"op":"progress","id":1,"index":index,"text":"","label":"已完成 · 查找文件"});
+        assert_eq!(db.run(line)["recorded"], true, "{index}");
+    }
+    let extra = json!({"op":"progress","id":1,"index":17,"text":"","label":"已完成 · 查找文件"});
+    assert!(db.run(extra)["error"].is_string());
+}
+
+#[test]
 fn streamed_agent_keeps_arguments_private_and_orders_activity() {
     let db = Workspace::new();
     let start = db
@@ -759,7 +792,7 @@ fn streamed_agent_keeps_arguments_private_and_orders_activity() {
     let mut state = Value::Null;
     let chunks = [
         json!({"content":"我先查看。","reasoning_content":"不可见"}),
-        json!({"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read_text_file","arguments":"{\"name\":\""}}]}),
+        json!({"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read_text_file","arguments":"{\"scope\":\"workspace\",\"path\":\""}}]}),
         json!({"tool_calls":[{"index":0,"function":{"arguments":"笔记.txt\"}"}}]}),
     ];
     for (i, delta) in chunks.into_iter().enumerate() {
@@ -776,7 +809,7 @@ fn streamed_agent_keeps_arguments_private_and_orders_activity() {
     }
     let end = json!({"op":"agent_frame","api":"chat","seq":4,"state":state,"frame":"data: [DONE]"});
     let step = db.run(json!({"op":"inspect","api":"chat","response":db.run(end)["response"]}));
-    assert_eq!(step["args"]["name"], "笔记.txt");
+    assert_eq!(step["args"]["path"], "笔记.txt");
     assert_eq!(step["callId"], "r1");
     let progress =
         json!({"op":"progress","id":1,"index":0,"text":"我先查看。","label":"已完成 · 读取文件"});
@@ -838,13 +871,39 @@ fn local_search_accepts_filters_but_never_targets_or_approval() {
         )
     };
     for filter in ["", ".pdf", "笔记"] {
-        assert_eq!(
-            inspect("search_files", json!({"query":filter}))["args"]["query"],
-            filter
-        );
+        let args = json!({"scope":"device","path":"","query":filter,"type":"audio"});
+        assert_eq!(inspect("search_files", args.clone())["args"], args);
     }
     for filter in ["../file", "a/b", "file:uri", "a\n", ".."] {
-        assert!(inspect("search_files", json!({"query":filter}))["error"].is_string());
+        let args = json!({"scope":"workspace","path":"","query":filter,"type":"any"});
+        assert!(inspect("search_files", args)["error"].is_string());
+    }
+    for args in [
+        json!({"query":"qq"}),
+        json!({"scope":"workspace","path":"","query":"qq","type":"exe"}),
+        json!({"scope":"workspace","path":"/","query":"qq","type":"any"}),
+        json!({"scope":"workspace","path":"","query":"qq"}),
+    ] {
+        assert!(inspect("search_files", args)["error"].is_string());
+    }
+    for (name, valid, invalid) in [
+        ("count_images", json!({"days":31}), json!({"days":32})),
+        (
+            "device_status",
+            json!({"metric":"battery"}),
+            json!({"metric":"other"}),
+        ),
+        (
+            "open_settings",
+            json!({"page":"app"}),
+            json!({"page":"other"}),
+        ),
+    ] {
+        assert_eq!(inspect(name, valid.clone())["args"], valid);
+        assert!(inspect(name, invalid)["error"].is_string());
+        let mut extra = valid;
+        extra["extra"] = json!(true);
+        assert!(inspect(name, extra)["error"].is_string());
     }
     let today = json!({"days":1,"offset":0});
     assert_eq!(inspect("search_photos", today.clone())["args"], today);

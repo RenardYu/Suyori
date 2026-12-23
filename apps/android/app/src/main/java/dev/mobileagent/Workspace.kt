@@ -11,19 +11,22 @@ import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 enum class AccessMode(val label: String, val detail: String) {
-    ASK("请求批准", "查找照片、查看或更改文件前都问我。"),
-    ASSISTED("帮我批准", "自动把文件名和类型发给模型，其他操作先问我。"),
-    FULL("完全访问权限", "自动查找照片和文件，可发送工作区文本给模型并新建 TXT。");
+    ASK("请求批准", "查找、读取或更改文件和照片前都先问我。"),
+    ASSISTED("帮我批准", "自动查找和列出工作区文件，读取正文、访问手机存储和更改前问我。"),
+    FULL("完全访问权限", "自动查找、读取、新建和移动文件，含已授权的手机存储。覆盖和删除仍需确认。");
 
+    // 只决定是否弹出应用内确认。系统权限始终由用户在系统界面授予。
     internal fun allows(action: DeviceAction) = when (action) {
         is DeviceAction.Search -> this == FULL
-        DeviceAction.ListFiles -> this != ASK
-        is DeviceAction.ReadFile, is DeviceAction.CreateFile -> this == FULL
+        is DeviceAction.ListFiles -> this == FULL || (this == ASSISTED && action.scope == Scope.WORKSPACE)
+        is DeviceAction.FindFiles -> this == FULL || (this == ASSISTED && action.scope == Scope.WORKSPACE)
+        is DeviceAction.ReadFile, is DeviceAction.CreateFile, is DeviceAction.MakeFolder, is DeviceAction.Move -> this == FULL
         else -> false
     }
 }
@@ -170,16 +173,14 @@ class Workspace @JvmOverloads constructor(
     private val folders = androidx.compose.runtime.mutableStateMapOf<String, LocalFolder>()
     internal val folder get() = folders[draftKey] ?: defaultFolder
 
+    // 工具执行期间不能切换工作区，避免同一个相对路径指向另一个目录。
     fun pickFolder(uri: android.net.Uri) {
-        val request = tool
-        if (writing || busy || (waiting && ((request?.action !is DeviceAction.Files &&
-                request?.action !is DeviceAction.FindFiles) || active?.thread != current))) return
+        if (writing || busy || waiting) return
         val selected = try { LocalFolder.selected(uri) } catch (_: Exception) {
             error = "无法访问这个文件夹，请重新选择"
             return
         }
         selectFolder(selected)
-        if (request?.hits is SearchHits.Files && request.hits.root != selected) request.answer.complete(false)
     }
 
     private fun selectFolder(selected: LocalFolder?) {
@@ -327,105 +328,129 @@ class Workspace @JvmOverloads constructor(
     internal var tool by mutableStateOf<ToolPrompt?>(null)
         private set
 
-    // 搜索、勾选和系统回调分属不同提示。每个提示只接收一次当前会话的答复。
+    // 相册查找、勾选和系统回调分属不同提示。每个提示只接收一次当前会话的答复。
     private suspend fun search(id: Long, provider: Provider, action: DeviceAction.Search): JSONObject {
         val app = getApplication<Application>()
-        val photos = action is DeviceAction.FindPhotos
-        val period = (action as? DeviceAction.FindPhotos)?.let { PhotoPeriod.of(it) }
+        val period = PhotoPeriod.of(action as DeviceAction.FindPhotos)
         fun result(status: String, count: Int = 0, partial: Boolean = false) =
-            JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", photos)
+            JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", true)
                 .put("status", status).put("count", count).put("partial", partial)
-        var root = defaultFolder
         suspend fun ask(request: ToolPrompt) = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
             tool = request
             try {
                 val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
-                if (accepted && request.hits == null && request.system == null) root = folder
                 if (accepted && request.selected.isNotEmpty()) writing = true
                 accepted
             } finally {
                 if (tool === request) tool = null
             }
         }
-        while (true) {
-            val automatic = withContext(Dispatchers.Main) {
-                check(active?.id == id && waiting && !busy)
-                // 在同一个主线程回合固定权限和目录，切换会话不能替换操作目标。
-                root = folder
-                active?.thread == current && mode.allows(action)
-            }
-            if (!automatic || (photos && !PhotoCount.available(app))) {
-                val permission = ToolPrompt(action, provider, period = period, automatic = automatic)
-                if (!ask(permission)) return result(if (permission.permissionDenied) "no_access" else "denied")
-            }
-            val hits = try {
-                when (action) {
-                    is DeviceAction.FindFiles -> root.findFiles(app.contentResolver, action.query)
-                    is DeviceAction.FindPhotos -> PhotoLibrary.find(app, checkNotNull(period))
-                }
-            } catch (e: CancellationException) { throw e }
+        val automatic = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            active?.thread == current && mode.allows(action)
+        }
+        if (!automatic || !PhotoCount.available(app)) {
+            val permission = ToolPrompt(action, provider, period = period, automatic = automatic)
+            if (!ask(permission)) return result(if (permission.permissionDenied) "no_access" else "denied")
+        }
+        val hits = try { PhotoLibrary.find(app, period) }
+            catch (e: CancellationException) { throw e }
             catch (_: SecurityException) { return result("no_access") }
             catch (_: Exception) { return result("unavailable") }
-            if (photos && hits.size == 0) return result("viewed", 0, hits.partial)
-            val review = ToolPrompt(action, provider, hits)
-            val accepted = ask(review)
-            if (hits is SearchHits.Files && !accepted && withContext(Dispatchers.Main) { active?.thread == current && folder != root }) continue
-            if (!accepted || review.selected.isEmpty()) return result("viewed", hits.size, hits.partial)
-            return when (hits) {
-                is SearchHits.Files -> {
-                    val file = hits.items[review.selected.single()]
-                    if (!file.canDelete) return result("changed")
-                    val status = try {
-                        file.source.change(app.contentResolver, DeviceAction.Delete(file.entry.name), file, null)
-                    } catch (_: Exception) { "unverified" }
-                    result(status, if (status == "deleted") 1 else 0)
-                }
-                is SearchHits.Photos -> {
-                    val chosen = review.selected.map { hits.items[it] }
-                    val sender = try { PhotoLibrary.trash(app, hits, chosen) } catch (_: Exception) { null }
-                        ?: return result("changed")
-                    if (!ask(ToolPrompt(action, provider, system = sender))) return result("denied")
-                    val verified = runCatching { PhotoLibrary.verify(app, hits, chosen) }.getOrDefault(false)
-                    if (verified) result("trashed", chosen.size) else result("unverified")
-                }
+        if (hits.size == 0) return result("viewed", 0, hits.partial)
+        val review = ToolPrompt(action, provider, hits)
+        if (!ask(review) || review.selected.isEmpty()) return result("viewed", hits.size, hits.partial)
+        val chosen = review.selected.map { hits.items[it] }
+        val sender = try { PhotoLibrary.trash(app, hits, chosen) } catch (_: Exception) { null }
+            ?: return result("changed")
+        if (!ask(ToolPrompt(action, provider, system = sender))) return result("denied")
+        val verified = runCatching { PhotoLibrary.verify(app, hits, chosen) }.getOrDefault(false)
+        return if (verified) result("trashed", chosen.size) else result("unverified")
+    }
+
+    private suspend fun ask(id: Long, request: ToolPrompt): Boolean = withContext(Dispatchers.Main) {
+        check(active?.id == id && waiting && !busy)
+        tool = request
+        try {
+            request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+        } finally {
+            if (tool === request) tool = null
+        }
+    }
+
+    // 文件工具：在同一主线程回合固定批准模式和根目录。系统授权、目标快照和应用内确认依次检查。
+    private suspend fun files(id: Long, provider: Provider, action: DeviceAction.Files): JSONObject {
+        val app = getApplication<Application>()
+        fun failure(code: String) = JSONObject().put("error", code)
+        val (automatic, workspace) = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            (active?.thread == current && mode.allows(action)) to folder
+        }
+        val device = action.scope == Scope.DEVICE
+        fun locate(): AgentRoot? = when {
+            !device -> AgentRoot.of(app, workspace)
+            StorageAccess.allFiles(app) -> AgentRoot.device(app)
+            else -> null
+        }
+        // 没有所有文件访问权限时，查找可退回系统媒体库，其他操作必须先开启权限。
+        fun reachable(root: AgentRoot?) = root != null || (action is DeviceAction.FindFiles && MediaIndex.available(app, action.kind))
+        val place = if (device) Scope.DEVICE.title else workspace.title
+        var root = try { locate() } catch (e: FileError) { return failure(e.code) }
+        var approved = automatic
+        if (root == null && (!automatic || !reachable(root))) {
+            val access = ToolPrompt(action, provider, place = place, needsAccess = true)
+            if (!ask(id, access)) return failure(if (access.permissionDenied) "no_access" else "permission_denied")
+            root = locate()
+            if (!reachable(root)) return failure("no_access")
+            // 用户在同一提示中看到了具体操作并开启权限，视为同意本次调用。
+            approved = true
+        }
+        var snapshot: FileSnapshot? = null
+        if (action is DeviceAction.Existing) {
+            val target = root ?: return failure("no_access")
+            snapshot = try {
+                withContext(Dispatchers.IO) { target.snapshot(action.path, action is DeviceAction.Overwrite) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: FileError) { return failure(e.code) }
+            catch (_: SecurityException) { return failure("no_access") }
+            catch (_: Exception) { return failure("unavailable") }
+            approved = false
+        }
+        if (!approved && !ask(id, ToolPrompt(action, provider, place = place, snapshot = snapshot))) {
+            return failure("permission_denied")
+        }
+        val writes = action is DeviceAction.Write
+        if (writes) withContext(Dispatchers.Main) { writing = true }
+        try {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val target = root
+                    if (target != null) target.run(action, snapshot)
+                    else {
+                        val find = action as DeviceAction.FindFiles
+                        MediaIndex.search(app, find.path, find.query, find.kind)
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: FileError) { failure(e.code) }
+                catch (_: SecurityException) { failure("no_access") }
+                catch (_: Exception) { failure(if (writes) "unverified" else "unavailable") }
             }
+        } finally {
+            if (writes) withContext(NonCancellable + Dispatchers.Main) { writing = false }
         }
     }
 
     private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
         if (action is DeviceAction.Search) return search(id, provider, action)
-        val prompt = ToolPrompt(action, provider)
-        var selectedFolder: LocalFolder? = null
-        val allowed = withContext(Dispatchers.Main) {
+        if (action is DeviceAction.Files) return files(id, provider, action)
+        val automatic = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
-            if (active?.thread == current && mode.allows(action)) {
-                selectedFolder = folder
-                if (action is DeviceAction.Write) writing = true
-                return@withContext true
-            }
-            tool = prompt
-            try {
-                val approved = prompt.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
-                if (approved && action is DeviceAction.Files) selectedFolder = folder
-                if (action is DeviceAction.Write) writing = true
-                approved
-            } finally {
-                if (tool === prompt) tool = null
-            }
+            active?.thread == current && mode.allows(action)
         }
-        if (action is DeviceAction.Write) {
-            val status = if (!allowed) "denied" else try {
-                action.execute(getApplication(), selectedFolder, prompt.review, prompt.destination).getString("status")
-            } catch (_: Exception) { "unverified" }
-            return JSONObject().put("op", "file_result").put("v", 1).put("id", id)
-                .put("name", action.name).put("status", status)
-        }
-        if (!allowed) {
-            return JSONObject().put("error", "permission_denied")
-        }
+        if (!automatic && !ask(id, ToolPrompt(action, provider))) return JSONObject().put("error", "permission_denied")
         return try {
-            action.execute(getApplication(), selectedFolder)
+            withContext(Dispatchers.IO) { action.execute(getApplication()) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -460,18 +485,27 @@ class Workspace @JvmOverloads constructor(
                             val receipt = perform(id, provider, action)
                             val status = when (receipt.optString("error", receipt.optString("status"))) {
                                 "denied", "permission_denied" -> "已拒绝"
-                                "unavailable", "no_access", "unverified", "restored", "unsupported" -> "未完成"
-                                "exists", "changed" -> "已跳过"
-                                else -> "已完成"
+                                "exists", "changed", "not_empty" -> "已跳过"
+                                "", "viewed", "trashed", "deleted", "created", "overwritten", "folder_created", "moved" -> "已完成"
+                                else -> "未完成"
                             }
+                            // 查找结果只在活动行显示数量，路径留在工具回执和模型回答中。
+                            val count = receipt.optJSONArray("matches")?.length()
+                            val detail = if (count == null) "" else
+                                "（" + count + (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
                             withContext(Dispatchers.Main) {
                                 check(active?.id == id)
-                                val line = ActivityLine(playback.target, status + " · " + action.label)
+                                // 完整路径保留在确认提示，活动行限制在核心的字节上限内。
+                                val label = action.label.let {
+                                    if (it.length <= 240) it else it.take(116).dropLastWhile(Char::isHighSurrogate) +
+                                        "…" + it.takeLast(116).dropWhile(Char::isLowSurrogate)
+                                }
+                                val line = ActivityLine(playback.target, status + " · " + label + detail)
                                 engine.progress(id, activity.size, line)
                                 activity = activity + line
                                 playback.start(id)
                             }
-                            if (action is DeviceAction.Write || action is DeviceAction.Search) {
+                            if (action is DeviceAction.Search) {
                                 check(engine.execute(receipt).error == null)
                                 finished = true
                             }

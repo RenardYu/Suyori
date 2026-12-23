@@ -75,45 +75,119 @@ extension ModelCatalogTests {
     func testAccessApprovalScope() {
         for mode in AccessMode.allCases {
             XCTAssertEqual(mode.allows(.list), mode != .ask)
-            XCTAssertEqual(mode.allows(.read), mode == .full)
-            XCTAssertEqual(mode.allows(.create), mode == .full)
-            for action in [FileAction.overwrite, .move, .delete] {
-                XCTAssertFalse(mode.allows(action))
+            XCTAssertEqual(mode.allows(.search), mode != .ask)
+            for action in [FileAction.read, .create, .folder, .move] {
+                XCTAssertEqual(mode.allows(action), mode == .full)
             }
+            XCTAssertFalse(mode.allows(.overwrite))
+            XCTAssertFalse(mode.allows(.delete))
         }
     }
 
-    func testChangesOnTemporaryFiles() throws {
+    func testToolArgumentsAreRevalidated() {
+        let folder = LocalFolder(root: FileManager.default.temporaryDirectory)
+        func parse(_ tool: String, _ args: [String: Any]) -> FilePrompt? {
+            FilePrompt(tool: tool, args: args, folder: folder, provider: .deepseek)
+        }
+        XCTAssertEqual(parse("list_files", ["scope": "workspace", "path": ""])?.action, .list)
+        XCTAssertEqual(parse("search_files", ["scope": "workspace", "path": "a/b", "query": ".mp3", "type": "audio"])?.kind, "audio")
+        XCTAssertEqual(parse("move_file", ["scope": "device", "path": "a", "to": "b/a"])?.scope, "device")
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": ""]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": "../a"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": "a//b"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": "a/.git/b"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": "a\u{202E}b"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": "a", "name": "a"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "other", "path": "a"]))
+        XCTAssertNil(parse("search_files", ["scope": "workspace", "path": "", "query": "a", "type": "music"]))
+        XCTAssertNil(parse("move_file", ["scope": "workspace", "path": "a", "to": "a/b"]))
+        XCTAssertNil(parse("read_text_file", ["scope": "workspace", "path": Array(repeating: "a", count: 33).joined(separator: "/")]))
+        XCTAssertEqual(LocalFolder.trimPartial(Data([0x61, 0xE4, 0xBD])), Data([0x61]))
+        XCTAssertEqual(LocalFolder.trimPartial(Data([0x61, 0xE4, 0xBD, 0xA0])), Data([0x61, 0xE4, 0xBD, 0xA0]))
+    }
+
+    func testRelativePathToolsOnTemporaryFiles() throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? manager.removeItem(at: root) }
-        let target = root.appending(path: "目标")
-        try manager.createDirectory(at: target, withIntermediateDirectories: true)
-        let source = LocalFolder(root: root)
-        let destination = LocalFolder(root: target)
-        func prompt(_ action: FileAction, name: String = "笔记.txt") -> FilePrompt {
-            FilePrompt(action: action, name: name, content: "短", provider: .deepseek)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        let folder = LocalFolder(root: root)
+        func call(_ action: FileAction, _ path: String, to: String = "", query: String = "", kind: String = "any",
+                  content: String = "", review: Bool = false) throws -> [String: Any] {
+            var prompt = FilePrompt(action: action, folder: folder, path: path, to: to, query: query, kind: kind,
+                                    content: content, provider: .deepseek)
+            if review { prompt.review = try folder.review(prompt) }
+            let output = folder.perform(prompt).output
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
         }
-        let edit = prompt(.overwrite), move = prompt(.move), delete = prompt(.delete)
-        XCTAssertThrowsError(try source.review(edit))
-        XCTAssertThrowsError(try source.review(prompt(.delete, name: "目标")))
-        try manager.createSymbolicLink(at: root.appending(path: "链接"), withDestinationURL: target)
-        XCTAssertThrowsError(try source.review(prompt(.move, name: "链接")))
-        XCTAssertEqual(try source.create(edit.name, content: "原始文件"), "created")
-        let old = try source.review(edit)
-        XCTAssertEqual(try source.change(edit, review: old, destination: nil), "overwritten")
-        XCTAssertEqual(try source.read(edit.name), "短")
-        XCTAssertEqual(try source.change(edit, review: old, destination: nil), "changed")
-        XCTAssertEqual(try destination.create(edit.name, content: "同名"), "created")
-        let current = try source.review(move)
-        XCTAssertEqual(try source.change(move, review: current, destination: destination), "exists")
-        XCTAssertEqual(try destination.read(edit.name), "同名")
-        XCTAssertEqual(try destination.change(delete, review: destination.review(delete), destination: nil), "deleted")
-        XCTAssertEqual(try source.change(move, review: current, destination: destination), "moved")
-        XCTAssertThrowsError(try source.read(edit.name))
-        XCTAssertEqual(try destination.read(edit.name), "短")
-        XCTAssertEqual(try destination.change(delete, review: destination.review(delete), destination: nil), "deleted")
-        XCTAssertTrue(try destination.entries().isEmpty)
+        XCTAssertEqual(try call(.folder, "笔记")["status"] as? String, "folder_created")
+        XCTAssertEqual(try call(.folder, "笔记")["error"] as? String, "exists")
+        XCTAssertEqual(try call(.create, "缺失/a.md", content: "x")["error"] as? String, "not_found")
+        XCTAssertEqual(try call(.create, "笔记/a.md", content: "原始")["status"] as? String, "created")
+        XCTAssertEqual(try call(.create, "笔记/a.md", content: "重复")["error"] as? String, "exists")
+        XCTAssertEqual(try call(.create, "大.txt", content: String(repeating: "a", count: 65537))["error"] as? String, "too_large")
+        XCTAssertEqual(try call(.read, "笔记")["error"] as? String, "unsupported")
+        XCTAssertEqual(try call(.list, "笔记/a.md")["error"] as? String, "unsupported")
+        XCTAssertEqual(try call(.search, "笔记/a.md")["error"] as? String, "unsupported")
+        XCTAssertEqual(try call(.read, "笔记/缺失")["error"] as? String, "not_found")
+        let read = try call(.read, "笔记/a.md")
+        XCTAssertEqual(Set(read.keys), ["path", "text", "size", "truncated"])
+        XCTAssertEqual(read["text"] as? String, "原始")
+        XCTAssertEqual(read["truncated"] as? Bool, false)
+        // 截断时去掉不完整的多字节字符。
+        try Data((String(repeating: "a", count: 65535) + "你").utf8).write(to: root.appending(path: "笔记/长.txt"))
+        let long = try call(.read, "笔记/长.txt")
+        XCTAssertEqual(long["truncated"] as? Bool, true)
+        XCTAssertEqual(long["size"] as? Int, 65538)
+        XCTAssertEqual((long["text"] as? String)?.utf8.count, 65535)
+        try Data([0x61, 0]).write(to: root.appending(path: "二进制.bin"))
+        XCTAssertEqual(try call(.read, "二进制.bin")["error"] as? String, "not_text")
+        try Data("隐藏".utf8).write(to: root.appending(path: ".隐藏.txt"))
+        try manager.createSymbolicLink(at: root.appending(path: "链接"), withDestinationURL: root.appending(path: "笔记"))
+        XCTAssertNotNil(try call(.read, "链接/a.md")["error"])
+        XCTAssertNotNil(try call(.list, "链接")["error"])
+        try Data().write(to: root.appending(path: "bad:name"))
+        let listing = try call(.list, "")
+        XCTAssertEqual(Set(listing.keys), ["path", "entries", "truncated"])
+        let entries = try XCTUnwrap(listing["entries"] as? [[String: Any]])
+        XCTAssertEqual(entries.compactMap { $0["name"] as? String }, ["笔记", "二进制.bin"])
+        XCTAssertNil(entries[0]["size"])
+        XCTAssertEqual(entries[1]["size"] as? Int, 2)
+        XCTAssertEqual((entries[1]["modified"] as? String)?.count, 16)
+        XCTAssertEqual(listing["truncated"] as? Bool, false)
+        let found = try call(.search, "", query: "A", kind: "document")
+        XCTAssertEqual((found["matches"] as? [[String: Any]])?.compactMap { $0["path"] as? String }, ["笔记/a.md"])
+        XCTAssertEqual(found["source"] as? String, "files")
+        XCTAssertEqual(found["truncated"] as? Bool, false)
+        let folders = try call(.search, "", kind: "folder")
+        XCTAssertEqual((folders["matches"] as? [[String: Any]])?.compactMap { $0["path"] as? String }, ["笔记"])
+        XCTAssertEqual(try call(.search, "笔记", query: "长")["scanned"] as? Int, 2)
+        // 覆盖前的快照与执行时不一致则跳过。
+        var edit = FilePrompt(action: .overwrite, folder: folder, path: "笔记/a.md", content: "新", provider: .deepseek)
+        edit.review = try folder.review(edit)
+        XCTAssertEqual(edit.review?.original, Data("原始".utf8))
+        XCTAssertNil(folder.perform(edit).error)
+        XCTAssertEqual(try folder.read("笔记/a.md"), "新")
+        XCTAssertEqual(folder.perform(edit).error, "changed")
+        XCTAssertEqual(try call(.overwrite, "笔记/a.md", content: "无快照")["error"] as? String, "changed")
+        XCTAssertEqual(try call(.move, "笔记/a.md", to: "笔记/长.txt")["error"] as? String, "exists")
+        XCTAssertEqual(try call(.move, "笔记/a.md", to: "缺失/a.md")["error"] as? String, "not_found")
+        let moved = try call(.move, "笔记/a.md", to: "b.md")
+        XCTAssertEqual(moved["status"] as? String, "moved")
+        XCTAssertEqual(moved["to"] as? String, "b.md")
+        XCTAssertEqual(try folder.read("b.md"), "新")
+        XCTAssertThrowsError(try folder.review(FilePrompt(action: .delete, folder: folder, path: "笔记", provider: .deepseek)))
+        XCTAssertEqual(try call(.delete, "b.md")["error"] as? String, "changed")
+        XCTAssertEqual(try call(.delete, "笔记/长.txt", review: true)["status"] as? String, "deleted")
+        let hidden = root.appending(path: "笔记/.keep")
+        try Data().write(to: hidden)
+        XCTAssertThrowsError(try folder.review(FilePrompt(action: .delete, folder: folder, path: "笔记", provider: .deepseek))) {
+            XCTAssertEqual(FileFailure($0), .notEmpty)
+        }
+        try manager.removeItem(at: hidden)
+        XCTAssertEqual(try call(.delete, "笔记", review: true)["status"] as? String, "deleted")
+        XCTAssertEqual(try call(.delete, "b.md", review: true)["status"] as? String, "deleted")
+        XCTAssertEqual(try folder.entries().map(\.name), ["二进制.bin"])
     }
 
     @MainActor
@@ -256,10 +330,17 @@ extension ModelCatalogTests {
         let home = store.folder
         XCTAssertTrue(home.isDefault)
         XCTAssertEqual(home.title, "默认工作区")
-        XCTAssertEqual(try home.create("备忘.txt", content: "本机"), "created")
-        XCTAssertEqual(try home.create("备忘.txt", content: "重复"), "exists")
+        func create(_ path: String, _ content: String) -> String? {
+            let receipt = home.perform(FilePrompt(action: .create, folder: home, path: path, content: content, provider: .deepseek))
+            return receipt.error ?? "created"
+        }
+        XCTAssertEqual(create("备忘.txt", "本机"), "created")
+        XCTAssertEqual(create("备忘.txt", "重复"), "exists")
+        XCTAssertNil(home.perform(FilePrompt(action: .folder, folder: home, path: "子目录", provider: .deepseek)).error)
+        XCTAssertEqual(create("子目录/记录.md", "嵌套"), "created")
+        XCTAssertEqual(try home.read("子目录/记录.md"), "嵌套")
         try Data("附件".utf8).write(to: directory.appending(component: "附件.txt"))
-        XCTAssertEqual(try home.entries().map(\.name), ["备忘.txt"])
+        XCTAssertEqual(try home.entries().map(\.name), ["子目录", "备忘.txt"])
         XCTAssertThrowsError(try home.read("../附件.txt"))
         let reopened = Workspace(engine: Engine(directory: directory))
         XCTAssertEqual(try reopened.folder.read("备忘.txt"), "本机")
@@ -353,7 +434,7 @@ extension ModelCatalogTests {
             }
             if calls == 2 { XCTAssertTrue(request.contains("哪个文件")); XCTAssertTrue(request.contains("笔记.txt")) }
             let name = calls == 1 ? "ask_user" : "read_text_file"
-            let args = calls == 1 ? #"{"question":"哪个文件？","options":["甲.txt","乙.txt"]}"# : #"{"name":"笔记.txt"}"#
+            let args = calls == 1 ? #"{"question":"哪个文件？","options":["甲.txt","乙.txt"]}"# : #"{"scope":"workspace","path":"笔记.txt"}"#
             let call: [String: Any] = ["id":"x", "type":"function", "function":["name":name, "arguments":args]]
             let choice: [String: Any] = ["finish_reason":"tool_calls", "message":["tool_calls":[call]]]
             return try JSONSerialization.data(withJSONObject: ["choices":[choice]])
@@ -372,7 +453,8 @@ extension ModelCatalogTests {
         await store.send()
         for _ in 0..<200 where store.prompt == nil { try await Task.sleep(for: .milliseconds(10)) }
         let prompt = try XCTUnwrap(store.prompt)
-        XCTAssertEqual(prompt.name, "笔记.txt")
+        XCTAssertEqual(prompt.path, "笔记.txt")
+        XCTAssertEqual(prompt.action, .read)
         store.resolve(prompt, allow: false)
         for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(store.current, thread)
@@ -425,11 +507,16 @@ extension ModelCatalogTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let folder = LocalFolder(root: directory.appending(path: "笔记"))
         try FileManager.default.createDirectory(at: folder.root, withIntermediateDirectories: true)
-        XCTAssertEqual(try folder.create("草稿.txt", content: "留存"), "created")
-        var calls = 0
-        let store = Workspace(engine: Engine(directory: directory)) { _, _, _, _ in
-            calls += 1
-            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"file","type":"function","function":{"name":"delete_file","arguments":"{\"name\":\"草稿.txt\"}"}}]}}]}"#.utf8)
+        try Data("留存".utf8).write(to: folder.root.appending(path: "草稿.txt"))
+        var outputs = [String]()
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            if let last = messages.last, last["role"] as? String == "tool" {
+                outputs.append(last["content"] as? String ?? "")
+                return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"已处理"}}]}"#.utf8)
+            }
+            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"file","type":"function","function":{"name":"delete_file","arguments":"{\"scope\":\"workspace\",\"path\":\"草稿.txt\"}"}}]}}]}"#.utf8)
         }
         guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
             throw XCTSkip("已有配置")
@@ -444,10 +531,11 @@ extension ModelCatalogTests {
             await store.send()
             for _ in 0..<200 where store.prompt == nil { try await Task.sleep(for: .milliseconds(10)) }
             let prompt = try XCTUnwrap(store.prompt)
-            let review = try folder.review(prompt)
-            XCTAssertEqual(try folder.read(prompt.name), "留存")
+            XCTAssertEqual(prompt.action, .delete)
+            XCTAssertNotNil(prompt.review)
+            XCTAssertEqual(try folder.read(prompt.path), "留存")
             if let previous {
-                store.resolve(previous, allow: true, review: review)
+                store.resolve(previous, allow: true)
                 XCTAssertEqual(store.prompt?.id, prompt.id)
             } else {
                 let host = UIHostingController(rootView: ApprovalPreview(store: store))
@@ -461,14 +549,17 @@ extension ModelCatalogTests {
                 attachment.lifetime = .keepAlways
                 add(attachment)
             }
-            store.resolve(prompt, allow: allow, review: review)
+            store.resolve(prompt, allow: allow)
             for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(store.tasks.first?.status, "saved")
-            XCTAssertTrue(store.tasks.first?.text.contains(allow ? "已删除" : "已取消") == true)
+            XCTAssertEqual(store.tasks.first?.text, "已处理")
+            XCTAssertEqual(store.tasks.first?.activity.map(\.label), [(allow ? "已完成" : "已拒绝") + " · 删除「草稿.txt」"])
             previous = prompt
         }
+        XCTAssertEqual(outputs.count, 2)
+        XCTAssertTrue(outputs[0].contains("permission_denied"))
+        XCTAssertTrue(outputs[1].contains(#""status":"deleted""#))
         XCTAssertThrowsError(try folder.read("草稿.txt"))
-        XCTAssertEqual(calls, 2)
         store.resetFolder()
         XCTAssertEqual(store.mode, .ask)
     }
@@ -501,7 +592,7 @@ extension ModelCatalogTests {
     }
 
     @MainActor
-    func testLocalSearchApprovalAndSeparateDeletion() async throws {
+    func testAgentLoopSearchesReadsAndWritesWithRelativePaths() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = directory.appending(path: "授权")
@@ -510,13 +601,25 @@ extension ModelCatalogTests {
         let folder = LocalFolder(root: root)
         let target = nested.appending(path: "唯一目标.TXT")
         try Data("保留".utf8).write(to: target)
-        try Data("隐藏".utf8).write(to: root.appending(path: ".隐藏.txt"))
-        try FileManager.default.createSymbolicLink(at: root.appending(path: "链接.txt"), withDestinationURL: target)
-        var calls = 0
+        try Data("隐藏".utf8).write(to: root.appending(path: ".唯一隐藏.txt"))
+        try FileManager.default.createSymbolicLink(at: root.appending(path: "唯一链接.txt"), withDestinationURL: target)
+        let steps = [
+            ("search_files", #"{"scope":"workspace","path":"","query":"唯一","type":"any"}"#),
+            ("read_text_file", #"{"scope":"workspace","path":"资料/唯一目标.TXT"}"#),
+            ("create_text_file", #"{"scope":"workspace","path":"资料/摘要.md","content":"摘要"}"#),
+        ]
+        var seen = [String]()
         let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
-            calls += 1
-            XCTAssertFalse(String(decoding: try XCTUnwrap(body), as: UTF8.self).contains("唯一目标"))
-            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"find","type":"function","function":{"name":"search_files","arguments":"{\"query\":\".txt\"}"}}]}}]}"#.utf8)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            seen = messages.filter { $0["role"] as? String == "tool" }.compactMap { $0["content"] as? String }
+            guard seen.count < steps.count else {
+                return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"完成"}}]}"#.utf8)
+            }
+            let (name, args) = steps[seen.count]
+            let call: [String: Any] = ["id": "c\(seen.count)", "type": "function", "function": ["name": name, "arguments": args]]
+            let choice: [String: Any] = ["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]
+            return try JSONSerialization.data(withJSONObject: ["choices": [choice]])
         }
         guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
             throw XCTSkip("已有配置")
@@ -524,36 +627,128 @@ extension ModelCatalogTests {
         XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
         defer { _ = store.remove(.deepseek) }
         store.folder = folder
-        for mode in [AccessMode.ask, .assisted, .full] {
-            store.setAccess(mode)
-            store.input = "帮我查找文本文件"
-            await store.send()
-            for _ in 0..<200 where store.searchPrompt == nil { try await Task.sleep(for: .milliseconds(10)) }
-            if mode != .full {
-                let request = try XCTUnwrap(store.searchPrompt)
-                XCTAssertNil(request.hits)
-                store.resolveSearch(request, allow: mode != .ask)
-                if mode == .ask {
-                    for _ in 0..<200 where store.waiting { try await Task.sleep(for: .milliseconds(10)) }
-                    XCTAssertTrue(store.tasks.first?.text.contains("已取消") == true)
-                    XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
-                    continue
-                }
-                for _ in 0..<200 where store.searchPrompt == nil { try await Task.sleep(for: .milliseconds(10)) }
-            }
-            let review = try XCTUnwrap(store.searchPrompt)
-            let hits = try XCTUnwrap(review.hits)
-            XCTAssertEqual(hits.files.map(\.name), ["唯一目标.TXT"])
-            XCTAssertEqual(try Data(contentsOf: target), Data("保留".utf8))
-            store.resolveSearch(review, allow: true, selected: [1])
-            XCTAssertEqual(store.searchPrompt?.id, review.id)
-            store.resolveSearch(review, allow: mode == .full, selected: [0])
-            store.resolveSearch(review, allow: true, selected: [0])
-            for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(store.tasks.first?.text.contains(mode == .full ? "已删除" : "未删除") == true)
-            XCTAssertEqual(FileManager.default.fileExists(atPath: target.path), mode != .full)
+        store.setAccess(.assisted)
+        store.input = "找到唯一目标并写摘要"
+        await store.send()
+        // 帮我批准：查找自动执行，读取和新建逐次询问。
+        for expected in [FileAction.read, .create] {
+            for _ in 0..<300 where store.prompt == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let prompt = try XCTUnwrap(store.prompt)
+            XCTAssertEqual(prompt.action, expected)
+            XCTAssertEqual(prompt.folder, folder)
+            store.resolve(prompt, allow: true)
+            for _ in 0..<100 where store.prompt?.id == prompt.id { try await Task.sleep(for: .milliseconds(10)) }
         }
-        XCTAssertEqual(calls, 3)
+        for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.tasks.first?.text, "完成")
+        XCTAssertEqual(seen.count, 3)
+        XCTAssertTrue(seen[0].contains(#""path":"资料/唯一目标.TXT""#))
+        XCTAssertFalse(seen[0].contains("隐藏"))
+        XCTAssertFalse(seen[0].contains("链接"))
+        XCTAssertTrue(seen[1].contains("保留"))
+        XCTAssertTrue(seen[2].contains(#""status":"created""#))
+        XCTAssertEqual(try folder.read("资料/摘要.md"), "摘要")
+        XCTAssertEqual(store.tasks.first?.activity.map(\.label), [
+            "已完成 · 查找「唯一」（1 项）", "已完成 · 读取「资料/唯一目标.TXT」", "已完成 · 新建「资料/摘要.md」",
+        ])
+    }
+
+    @MainActor
+    func testMusicSearchUsesOnlyWorkspace() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var calls = 0
+        let answer = "工作区内没有找到，可以通过「＋」→「工作区」→「选择文件夹」指定音乐目录。"
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            let data = try XCTUnwrap(body)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            let instructions = try XCTUnwrap(messages.first?["content"] as? String)
+            XCTAssertTrue(instructions.contains("Search the workspace first"))
+            XCTAssertTrue(instructions.contains("「＋」→「工作区」→「选择文件夹」"))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(#""device""#))
+            calls += 1
+            if calls == 1 {
+                return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"music","type":"function","function":{"name":"search_files","arguments":"{\"scope\":\"workspace\",\"path\":\"\",\"query\":\"\",\"type\":\"audio\"}"}}]}}]}"#.utf8)
+            }
+            let output = try XCTUnwrap(messages.last?["content"] as? String)
+            XCTAssertTrue(output.contains(#""matches":[]"#))
+            return try JSONSerialization.data(withJSONObject: ["choices": [["finish_reason": "stop", "message": ["content": answer]]]])
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.setAccess(.assisted)
+        store.input = "我 QQ 音乐下载的歌在哪"
+        await store.send()
+        for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(store.prompt)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(store.tasks.first?.text, answer)
+    }
+
+    @MainActor
+    func testRepeatedActionReturnsDuplicateReceipt() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var seen = [String]()
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            seen = messages.filter { $0["role"] as? String == "tool" }.compactMap { $0["content"] as? String }
+            guard seen.count < 16 else {
+                XCTAssertEqual(request["tool_choice"] as? String, "none")
+                return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"列完了"}}]}"#.utf8)
+            }
+            let call: [String: Any] = ["id": "l\(seen.count)", "type": "function",
+                                       "function": ["name": "list_files", "arguments": #"{"scope":"workspace","path":""}"#]]
+            let choice: [String: Any] = ["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]
+            return try JSONSerialization.data(withJSONObject: ["choices": [choice]])
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.setAccess(.assisted)
+        store.input = "列出工作区"
+        await store.send()
+        for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(seen.count, 16)
+        XCTAssertTrue(seen.first?.contains(#""entries""#) == true)
+        XCTAssertTrue(seen.dropFirst().allSatisfy { $0 == #"{"error":"duplicate_call"}"# })
+        XCTAssertEqual(store.tasks.first?.text, "列完了")
+        XCTAssertEqual(store.tasks.first?.activity.count, 1)
+    }
+
+    @MainActor
+    func testDeviceScopeIsUnsupportedOnIOS() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var seen = [String]()
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            seen = messages.filter { $0["role"] as? String == "tool" }.compactMap { $0["content"] as? String }
+            if !seen.isEmpty {
+                return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"不支持"}}]}"#.utf8)
+            }
+            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"d","type":"function","function":{"name":"list_files","arguments":"{\"scope\":\"device\",\"path\":\"\"}"}}]}}]}"#.utf8)
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.input = "列出手机文件"
+        await store.send()
+        for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(store.prompt)
+        XCTAssertEqual(seen, [#"{"error":"unsupported"}"#])
+        XCTAssertEqual(store.tasks.first?.text, "不支持")
     }
 }
 
@@ -567,11 +762,10 @@ extension ModelCatalogTests {
             throw XCTSkip("专用模拟器需预先授权并导入测试照片")
         }
         let search = try XCTUnwrap(LocalSearch(tool: "search_photos", args: ["days": 31, "offset": 0]))
-        let hits = try await search.find(in: LocalFolder(appDirectory: .temporaryDirectory), provider: .deepseek)
+        let hits = try await search.find()
         XCTAssertFalse(hits.photos.isEmpty)
         XCTAssertFalse(hits.accepts([]))
         XCTAssertFalse(hits.accepts([hits.count]))
-        XCTAssertTrue(hits.files.isEmpty)
     }
 }
 #endif

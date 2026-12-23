@@ -2,9 +2,9 @@
 
 **SwiftUI 和 Compose 负责交互，Rust 在手机进程内负责消息和任务。** 对话回复按节奏显示，文件访问由系统和用户授权。手机不需要常驻电脑、远程桌面或自建中转服务。
 
-## 统一对话（构建 13）
+## 统一对话与本机 Agent 模式（构建 14）
 
-**一个会话可以多次追问，一次发送也可以执行多步。** 侧栏按首问分组，模型与工具之间的往返不产生额外任务。普通回答直接结束。必要追问显示选项，用户可以自己输入。工具能做什么由手机上的执行器决定。系统权限与模型调用授权分开检查。
+**一个会话可以多次追问，一次发送最多执行 16 步工具调用。** 模型像编码 Agent 一样自己查找、列目录、读文件，再按要求整理，回执逐步交回模型。 侧栏按首问分组，模型与工具之间的往返不产生额外任务。普通回答直接结束。必要追问显示选项，用户可以自己输入。工具能做什么由手机上的执行器决定。系统权限与模型调用授权分开检查。
 
 ```mermaid
 sequenceDiagram
@@ -28,20 +28,20 @@ sequenceDiagram
             A->>S: 原生端在私有目录写入本轮副本
             S-->>A: 写入后返回，内容加入最后一条用户消息
         end
-        loop 最多 4 次推理
+        loop 最多 17 次推理、16 次工具调用
             A->>M: 异步 HTTPS POST，首次目标或附工具回执
             M-->>A: SSE 分片或完整 JSON
             A->>R: 同步解析工作流分片，终帧校验工具
             R-->>A: 正文增量或已验证提案
-            alt 本机查找提案
+            alt 相册查找提案
                 opt 未开启完全访问权限
                     A->>U: 请求查找指定范围
                     U-->>A: 允许查找或拒绝
                 end
                 opt 获批且已取得系统访问权
-                    A->>S: 后台查询工作区或相册
+                    A->>S: 后台查询相册
                     S-->>A: 返回可访问条目，仅在手机显示
-                    A->>U: 展示文件名或照片缩略图，默认不勾选
+                    A->>U: 展示照片缩略图，默认不勾选
                     opt 用户选择并确认删除
                         U->>A: 确认指定条目
                         A->>S: 复核快照，照片另发系统确认请求
@@ -52,19 +52,20 @@ sequenceDiagram
                 end
                 A->>R: 同步 search_result，仅提交汇总
                 R-->>A: SQLite 提交后 ACK，结束本轮
-            else 其他原生工具提案
-                A->>A: 校验白名单、参数、调用 ID 和次数
-                A->>A: 检查当前目录、批准模式和动作类型
-                opt 需要批准，含所有删除、移动、覆盖
-                    A->>U: 在输入框上方展示文件名、操作和后果
+            else 文件或设备工具提案
+                A->>A: 校验白名单、相对路径、调用 ID 和次数
+                A->>A: 固定范围根目录，检查批准模式和系统权限
+                opt 需要批准，含所有删除和覆盖
+                    A->>U: 在输入框上方展示路径、操作和后果，缺权限时附「去开启」
                     U-->>A: 确认具体动作或拒绝
                 end
                 opt 允许
                     A->>S: 需要时申请权限，再调用系统 API
                     S-->>A: 文件内容、数值、写入回读或失败
                 end
-                A->>R: 同步记录进度，文件变更另交 file_result
-                R-->>A: SQLite 提交后 ACK，文件变更或拒绝变更结束本轮
+                A->>R: 同步记录一行进度
+                R-->>A: SQLite 提交后 ACK
+                A->>M: 回执交回模型，进入下一次推理
             else 文本或必要追问
                 A->>R: JNI 同步 complete，结束循环
                 R-->>A: 事务提交后 ACK，回答或问题及选项
@@ -77,7 +78,7 @@ sequenceDiagram
 
 ### 文件与输出节奏
 
-Android 使用 [Storage Access Framework](https://developer.android.com/training/data-storage/shared/documents-files)，iOS 使用[系统目录选择器和文件协调](https://developer.apple.com/documentation/uikit/providing-access-to-directories)。未指定目录时使用应用私有的默认工作区，与数据库和附件隔离。用户可以为每段对话单独选目录，模型只提供文件名。应用不持久化目录授权，不扫描整机。系统文件提供器可能连接云盘。[操作权限](contracts.md#附件与操作权限)决定何时可自动列目录、读文本或新建 TXT。移动、删除和覆盖始终要逐次核对。Android 从默认工作区移出 TXT 时先校验新副本再移除源文件，外部目录间通过 [DocumentsContract](https://developer.android.com/reference/android/provider/DocumentsContract) 请求提供方直接移动，iOS 使用 [NSFileCoordinator](https://developer.apple.com/documentation/foundation/nsfilecoordinator) 协调源和目标。文件写入和 SQLite 记录无法原子提交，异常中断后应核对目录。
+Android 的所选目录使用 [Storage Access Framework](https://developer.android.com/training/data-storage/shared/documents-files)，手机存储使用用户在系统设置中开启的[所有文件访问权限](https://developer.android.com/training/data-storage/manage-all-files)，未开启时只读查询媒体库。iOS 使用[系统目录选择器和文件协调](https://developer.apple.com/documentation/uikit/providing-access-to-directories)，不能读取其他应用的私有文件。未指定目录时使用应用私有的默认工作区，与数据库和附件隔离。模型只提供范围和相对路径，宿主固定根目录、逐段拒绝符号链接。应用不持久化目录授权，只在模型调用查找时按预算遍历。系统文件提供器可能连接云盘。[操作权限](contracts.md#附件与操作权限)决定何时可自动列目录、读文本或新建 TXT。删除和覆盖始终要逐次核对快照。所选目录内通过 [DocumentsContract](https://developer.android.com/reference/android/provider/DocumentsContract) 请求提供方直接移动或重命名，iOS 使用 [NSFileCoordinator](https://developer.apple.com/documentation/foundation/nsfilecoordinator) 协调源和目标。文件写入和 SQLite 记录无法原子提交，异常中断后应核对目录。
 
 两端以约 32 毫秒为刷新间隔，小批量显示正文，积压时加快。终帧后最多按 26 个刷新周期消化余量，实际时间受设备负载影响。仅正文进入缓冲。工具参数、推理和凭据不显示。已执行的操作保留简短状态，历史消息直接展示。应用直连所选模型，不依赖自建服务器。
 

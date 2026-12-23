@@ -130,7 +130,7 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
             var confirmFull by remember { mutableStateOf(false) }
             if (confirmFull) AlertDialog(onDismissRequest = { confirmFull = false },
                 title = { Text("允许自动读写？") },
-                text = { Text("可自动查找已授权的照片和工作区文件，发送工作区名称和文本给模型并新建 TXT。照片只在本机预览，删除始终单独确认。") },
+                text = { Text("模型可自动查找、列出和读取工作区及已授权手机存储中的文件，并把路径和正文发给所选模型，也可自动新建和移动文件。覆盖和删除始终单独确认。") },
                 confirmButton = { TextButton({ store.setAccess(AccessMode.FULL); confirmFull = false; close() }) {
                     Text("允许", color = amber)
                 } },
@@ -151,7 +151,21 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
                     if (selected) Text("✓", color = if (mode == AccessMode.FULL) amber else accent)
                 }
             }
-            Text("仅限已授权的相册和工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。",
+            // 系统级文件权限独立于上面的批准模式，只能由用户在系统设置中开关。
+            val context = androidx.compose.ui.platform.LocalContext.current
+            var storage by remember { mutableStateOf(StorageAccess.allFiles(context)) }
+            val requestStorage = rememberStorageAccess { storage = it }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp).clickable { requestStorage() }.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("手机存储", color = ink, fontWeight = FontWeight.SemiBold)
+                    Text(if (storage) "已开启所有文件访问权限。Suyori 可在整个手机存储中查找和整理文件，可在系统设置中关闭。"
+                        else "未开启。开启后可自己找到 Download、Music、QQ 音乐等文件夹里的文件。",
+                        fontSize = 13.sp, color = quiet)
+                }
+                Text(if (storage) "已开启" else "去开启  ›", color = if (storage) quiet else accent, fontSize = 13.sp)
+            }
+            Text("照片和手机存储由系统单独授权。覆盖和删除始终要你确认。切换对话、工作区或重启后恢复逐次询问。",
                 Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
         }
     }

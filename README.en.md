@@ -22,6 +22,7 @@ Tap **选择模型** (choose model) and enter your OpenAI or DeepSeek API key to
 
 - **Chat** · Ask a question and follow up in the same conversation. No folder access is required.
 - **Ask about a file** · Tap **+** → **添加文件** (attach files), choose meeting notes and send them with “List action items by owner and deadline.”
+- **Find and organize files like Codex** · Ask “Where are the songs I downloaded in QQ Music?” or “Sort the PDFs in Download by month.” Suyori searches, lists folders and reads text on its own, then answers with relative paths. On Android, turn on **所有文件访问权限** (all-files access) in the approval sheet to cover the whole phone storage. On iOS it works inside the workspace and folders you pick.
 - **Manage files** · Ask “Save those action items as tasks.txt.” The file goes into the default workspace on your phone. Tap **+** → **工作区** (workspace) to browse files or choose a folder for this conversation.
 - **Find photos** · Ask “Show me today’s photos.” Preview and select them in the conversation. Deletion requires separate confirmation.
 
@@ -32,6 +33,6 @@ Tap **选择模型** (choose model) and enter your OpenAI or DeepSeek API key to
   <img src="docs/screenshots/ios-access.png" alt="Approval settings" width="23%">
 </p>
 
-Sending a message shares its contents and attachments with the selected model. API charges may apply. Attaching a file does not grant access to its folder. Suyori asks for approval above the composer before moving, deleting or overwriting a file.
+Sending a message shares its contents and attachments with the selected model. API charges may apply. Attaching a file does not grant access to its folder. Suyori always asks for approval above the composer before deleting or overwriting a file. Whether searching, reading, creating and moving run automatically depends on the approval mode.
 
 [Files and approvals](docs/contracts.md#附件与操作权限) · [Development](docs/development.md) · [Architecture](docs/architecture.md) · [Apache-2.0](LICENSE)

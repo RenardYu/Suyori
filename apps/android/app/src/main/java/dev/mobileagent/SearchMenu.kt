@@ -10,8 +10,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -48,7 +46,6 @@ internal fun SearchMenu(store: Workspace, prompt: ToolPrompt, action: DeviceActi
         return
     }
     when (val hits = prompt.hits) {
-        is SearchHits.Files -> FileResults(store, prompt, hits)
         is SearchHits.Photos -> PhotoResults(prompt, hits)
         null -> {
             val photos = action is DeviceAction.FindPhotos
@@ -70,52 +67,13 @@ internal fun SearchMenu(store: Workspace, prompt: ToolPrompt, action: DeviceActi
                 return
             }
             Text("允许" + action.label + "？", fontWeight = FontWeight.SemiBold)
-            Text(if (photos) "按加入相册的日期 · " + prompt.period?.label
-                else store.folder.title + "及其子文件夹", color = quiet, fontSize = 14.sp)
-            Text("结果只在本机显示，删除前会再问你。", color = quiet, fontSize = 13.sp)
+            Text("按加入相册的日期 · " + prompt.period?.label, color = quiet, fontSize = 14.sp)
+            Text("照片只在本机显示，删除前会再问你。", color = quiet, fontSize = 13.sp)
             Row {
                 Button({ allow() }) { Text("允许查找") }
                 TextButton({ prompt.answer.complete(false) }) { Text("不查找") }
-                if (!photos) FolderPicker(store)
             }
         }
-    }
-}
-
-@Composable
-private fun FileResults(store: Workspace, prompt: ToolPrompt, hits: SearchHits.Files) {
-    var chosen by remember { mutableStateOf<Int?>(null) }
-    val index = chosen
-    if (index != null) {
-        val file = hits.items[index]
-        Text("删除「" + file.entry.name + "」？", fontWeight = FontWeight.SemiBold)
-        Text(file.source.location, color = quiet)
-        Text("此操作可能无法恢复。", color = MaterialTheme.colorScheme.error)
-        Row {
-            Button({ prompt.choose(setOf(index)) }, colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error)) { Text("确认删除") }
-            TextButton({ chosen = null }) { Text("返回") }
-            TextButton({ prompt.answer.complete(false) }) { Text("不删除") }
-        }
-        return
-    }
-    Text(if (hits.size == 0) "在「" + hits.root.title + "」中没找到匹配文件"
-        else "找到 " + hits.size + " 个文件" + if (hits.partial) " · 部分结果" else "", fontWeight = FontWeight.SemiBold)
-    if (hits.root.isDefault) Text("要找手机里的其他文件，请选择所在文件夹。", fontSize = 13.sp, color = quiet)
-    if (hits.size > 0) LazyColumn(Modifier.heightIn(max = 165.dp)) {
-        itemsIndexed(hits.items) { i, file ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(file.entry.name, fontSize = 15.sp)
-                    Text(file.source.location, fontSize = 12.sp, color = quiet)
-                }
-                TextButton({ chosen = i }, enabled = file.canDelete) { Text(if (file.canDelete) "删除…" else "只读") }
-            }
-        }
-    }
-    Row {
-        FolderPicker(store)
-        TextButton({ prompt.answer.complete(false) }) { Text("完成") }
     }
 }
 

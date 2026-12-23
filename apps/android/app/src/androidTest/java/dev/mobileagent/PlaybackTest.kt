@@ -1,6 +1,7 @@
 package dev.mobileagent
 
 import android.content.Intent
+import android.provider.DocumentsContract as Documents
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
@@ -36,20 +37,15 @@ class PlaybackTest {
         val home = LocalFolder.default(context)
         assertTrue(home.isDefault)
         assertNull(home.pickerUri)
-        val resolver = context.contentResolver
+        val root = AgentRoot.of(context, home)
         val name = "local-" + java.util.UUID.randomUUID() + ".txt"
-        val create = DeviceAction.CreateFile(name, "初稿")
-        assertTrue(runCatching { home.create(resolver, create.copy(name = "../" + name)) }.isFailure)
-        assertEquals("created", home.create(resolver, create))
+        assertEquals("created", root.create(name, "初稿").getString("status"))
         try {
-            assertEquals("exists", home.create(resolver, create))
-            assertEquals("初稿", LocalFolder.default(context).read(resolver, name))
-            val edit = DeviceAction.Overwrite(name, "第二版")
-            assertEquals("overwritten", home.change(resolver, edit, home.review(resolver, edit), null))
-            assertEquals("第二版", home.read(resolver, name))
+            assertEquals("初稿", AgentRoot.of(context, LocalFolder.default(context)).read(name).getString("text"))
+            assertEquals("overwritten", root.overwrite(root.snapshot(name, true), "第二版").getString("status"))
+            assertEquals("第二版", home.read(context.contentResolver, name))
         } finally {
-            val delete = DeviceAction.Delete(name)
-            assertEquals("deleted", home.change(resolver, delete, home.review(resolver, delete), null))
+            assertEquals("deleted", root.delete(root.snapshot(name, false)).getString("status"))
         }
     }
 
@@ -98,41 +94,47 @@ class PlaybackTest {
             val selected = checkNotNull(folder)
             check(selected.title == "Suyori11")
             val context = runner.targetContext
-            assertTrue(DeviceAction.ListFiles.execute(context, selected).toString().contains("check.txt"))
-            assertTrue(DeviceAction.ReadFile("check.txt").execute(context, selected).getString("text").contains("Suyori"))
-            val name = "verified-" + System.currentTimeMillis() + ".txt"
-            val create = DeviceAction.CreateFile(name, "已核对")
-            assertEquals("created",create.execute(context, selected).getString("status"))
-            assertEquals("exists",create.copy(content = "不应覆盖").execute(context, selected).getString("status"))
-            assertEquals("已核对",selected.read(context.contentResolver, name))
-            // 只改动刚新建的随机文件，不操作用户提供的检查文件。
             val resolver = context.contentResolver
-            val edit = DeviceAction.Overwrite(name, "短")
-            val review = selected.review(resolver, edit)
-            assertEquals("已核对", review.original)
-            val stale = selected.review(resolver, DeviceAction.Delete(name))
-            assertEquals("overwritten", selected.change(resolver, edit, review, null))
-            assertEquals("短", selected.read(resolver, name))
-            assertEquals("changed", selected.change(resolver, DeviceAction.Delete(name), stale, null))
-            val move = DeviceAction.Move(name)
-            val current = selected.review(resolver, move)
-            assertEquals("exists", selected.change(resolver, move, current, selected))
-            val dir = checkNotNull(android.provider.DocumentsContract.createDocument(resolver, selected.uri,
-                android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "test-" + java.util.UUID.randomUUID()))
-            val target = LocalFolder(dir, "测试目标", selected)
-            assertTrue(runCatching { selected.review(resolver, DeviceAction.Delete(
-                selected.children(resolver).single { it.uri == dir }.name)) }.isFailure)
-            assertEquals("moved", selected.change(resolver, move, current, target))
-            assertEquals("短", target.read(resolver, name))
-            val delete = DeviceAction.Delete(name)
-            assertEquals("deleted", target.change(resolver, delete, target.review(resolver, delete), null))
-            val home = LocalFolder.default(context)
-            assertEquals("created", home.create(resolver, create))
-            assertEquals("moved", home.change(resolver, move, home.review(resolver, move), target))
-            assertEquals("已核对", target.read(resolver, name))
-            assertEquals("deleted", target.change(resolver, delete, target.review(resolver, delete), null))
-            assertTrue(target.children(resolver).isEmpty())
-            assertTrue(android.provider.DocumentsContract.deleteDocument(resolver, dir))
+            val base = TreeRoot(resolver, selected)
+            assertTrue(base.list("").toString().contains("check.txt"))
+            assertTrue(base.read("check.txt").getString("text").contains("Suyori"))
+            val name = "test-" + java.util.UUID.randomUUID()
+            assertEquals("folder_created", base.mkdir(name).getString("status"))
+            val dir = selected.children(resolver).single { it.name == name }
+            val folderUnderTest = LocalFolder(dir.uri, name, selected)
+            val root = TreeRoot(resolver, folderUnderTest)
+            runBlocking {
+                exerciseRoot(root) { path, bytes ->
+                    val uri = folderUnderTest.children(resolver).single { it.name == path }.uri
+                    checkNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+                }
+            }
+            val files = mutableListOf<android.net.Uri>()
+            try {
+                repeat(201) {
+                    files.add(checkNotNull(Documents.createDocument(resolver, dir.uri, "text/plain", "item$it.txt")))
+                }
+                val listing = root.list("")
+                assertTrue(listing.getBoolean("truncated"))
+                assertEquals(200, listing.getJSONArray("entries").length())
+                val search = runBlocking { root.search("", "item", FileKind.DOCUMENT) }
+                assertTrue(search.getBoolean("truncated"))
+                assertEquals(100, search.getJSONArray("matches").length())
+            } finally {
+                files.forEach { assertTrue(Documents.deleteDocument(resolver, it)) }
+            }
+            // 由测试提供方创建隐藏项，验证列表过滤和非空保护。
+            val hidden = checkNotNull(Documents.createDocument(
+                resolver, dir.uri, "text/plain", ".keep.txt"))
+            try {
+                assertTrue(folderUnderTest.children(resolver, hidden = true).single().name.startsWith('.'))
+                assertEquals(0, root.list("").getJSONArray("entries").length())
+                val error = runCatching { base.snapshot(name, false) }.exceptionOrNull()
+                assertEquals("not_empty", (error as? FileError)?.code)
+            } finally {
+                assertTrue(Documents.deleteDocument(resolver, hidden))
+            }
+            assertEquals("deleted", base.delete(base.snapshot(name, false)).getString("status"))
         } finally { runner.runOnMainSync { activity.finish() } }
     }
 }

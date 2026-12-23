@@ -4,6 +4,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -63,20 +65,29 @@ class DeviceAgentTest {
         }
         assertTrue(result.isFailure)
         assertEquals(1, operations)
+        var round = 0
+        val replay = runCatching {
+            runAgent("chat", JSONObject("""{"messages":[]}"""), {
+                if (round++ == 0) call("edit1")
+                else fileCall(1, "ask_user", JSONObject("""{"question":"哪个？","options":["a","b"]}"""))
+            }) { JSONObject() }
+        }
+        assertTrue(replay.isFailure)
+        assertEquals(2, round)
         for (args in listOf("""{"page":"wifi","intent":"extra"}""","""{"page":"unknown"}""")) {
             assertTrue(runCatching { DeviceAction.parse("open_settings",JSONObject(args)) }.isFailure)
         }
         assertTrue(runCatching { DeviceAction.parse("count_images",JSONObject("""{"days":99}""")) }.isFailure)
     }
 
-    @Test fun maxThreeStepsInSameRequest() = runBlocking {
+    @Test fun maxSixteenStepsInSameRequest() = runBlocking {
         var calls = 0
         var operations = 0
         runAgent("chat",JSONObject("""{"messages":[]}"""),{ body ->
             calls++
-            if (calls == 4) {
+            if (calls == 17) {
                 assertEquals("none",body.getString("tool_choice"))
-                assertEquals(6,body.getJSONArray("messages").length())
+                assertEquals(32,body.getJSONArray("messages").length())
                 JSONObject("""{"choices":[{"finish_reason":"stop","message":{"content":"完成"}}]}""")
             } else {
                 val result = call("id$calls")
@@ -86,8 +97,8 @@ class DeviceAgentTest {
                 result
             }
         }, { operations++; JSONObject().put("count",1) })
-        assertEquals(3,operations)
-        assertEquals(4,calls)
+        assertEquals(16,operations)
+        assertEquals(17,calls)
     }
 
     @Test fun responsesCarriesCallIdAndOnlyAggregate() = runBlocking {
@@ -96,6 +107,7 @@ class DeviceAgentTest {
             if (count++ == 0) JSONObject("""{"status":"completed","output":[{"type":"function_call",
                 "name":"count_images","call_id":"i","arguments":"{\"days\":7}"}]}""")
             else {
+                assertEquals("none", body.getString("tool_choice"))
                 val item = body.getJSONArray("input").getJSONObject(1)
                 assertEquals("function_call_output",item.getString("type"))
                 assertEquals("i",item.getString("call_id"))
@@ -125,10 +137,10 @@ class DeviceAgentTest {
             val request = checkNotNull(start.request)
             assertFalse(request.toString().contains("save_checklist"))
             val reply = runAgent("chat", request, {
-                if (count++ == 0) proposal("list_files", "{}")
+                if (count++ == 0) proposal("list_files", """{"scope":"workspace","path":""}""")
                 else proposal("ask_user", """{"question":"按什么整理？","options":["日期","类型"]}""")
             }, {
-                assertEquals(DeviceAction.ListFiles, it)
+                assertEquals(DeviceAction.ListFiles(Scope.WORKSPACE, ""), it)
                 JSONObject().put("entries", org.json.JSONArray())
             })
             val saved = engine.execute(JSONObject().put("v",1).put("op","complete")
@@ -138,35 +150,178 @@ class DeviceAgentTest {
             val next = engine.execute(Submission("work","按大小",Provider.DEEPSEEK,"example",saved.thread).command())
             assertEquals(saved.thread, next.tasks.single().thread)
             assertTrue(checkNotNull(next.request).toString().contains("按什么整理"))
-            assertTrue(inspect("chat", proposal("read_text_file", """{"name":"../a.txt"}""")).has("error"))
+            assertTrue(inspect("chat", proposal("read_text_file", """{"scope":"workspace","path":"../a.txt"}""")).has("error"))
         } finally { db.delete() }
     }
 
-    @Test fun fileChangesEndTheTurnEvenWhenDenied() = runBlocking {
+    @Test fun fileArgumentsAreRevalidated() {
+        fun args(path: String) = JSONObject().put("scope", "device").put("path", path)
+        fun reject(tool: String, data: JSONObject) {
+            assertTrue(data.toString(), runCatching { DeviceAction.parse(tool, data) }.isFailure)
+        }
+        assertEquals(DeviceAction.ReadFile(Scope.DEVICE, "a/笔记.md"),
+            DeviceAction.parse("read_text_file", args("a/笔记.md")))
+        for (path in listOf("", "/a", "..", "a/../b", "a/.b", "a//b", "a/", "a\\b", "a\u202eb",
+            "界".repeat(86), "a/".repeat(32) + "a", ("x".repeat(255) + "/").repeat(4) + "x")) {
+            reject("read_text_file", args(path))
+        }
+        reject("list_files", args("").put("scope", "other"))
+        reject("list_files", args("").put("extra", true))
+        reject("list_files", JSONObject().put("scope", "workspace"))
+        reject("move_file", args("a").put("to", "a/b"))
+        reject("move_file", args("a").put("to", "/b"))
+        val search = args("").put("type", "audio").put("query", ".mp3")
+        assertEquals(DeviceAction.FindFiles(Scope.DEVICE, "", ".mp3", FileKind.AUDIO),
+            DeviceAction.parse("search_files", search))
+        reject("search_files", search.put("query", "a/b"))
+        reject("search_files", search.put("query", "").put("type", "music"))
+    }
+
+    private fun fileCall(id: Int, name: String, args: JSONObject): JSONObject {
+        val response = call("edit$id")
+        response.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+            .getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function")
+            .put("name", name).put("arguments", args.toString())
+        return response
+    }
+
+    private fun lastOutput(body: JSONObject): JSONObject {
+        val messages = body.getJSONArray("messages")
+        return JSONObject(messages.getJSONObject(messages.length() - 1).getString("content"))
+    }
+
+    private fun done() = JSONObject("""{"choices":[{"finish_reason":"stop","message":{"content":"完成"}}]}""")
+
+    @Test fun duplicateWriteReturnsReceiptAndContinues() = runBlocking {
+        var calls = 0
+        var operations = 0
+        val args = JSONObject().put("scope", "workspace").put("path", "notes")
+        runAgent("chat", JSONObject("""{"messages":[]}"""), { body ->
+            when (++calls) {
+                1 -> fileCall(calls, "make_folder", args)
+                2 -> {
+                    assertEquals("folder_created", lastOutput(body).getString("status"))
+                    fileCall(calls, "make_folder", args)
+                }
+                3 -> {
+                    assertEquals("duplicate_call", lastOutput(body).getString("error"))
+                    fileCall(calls, "create_text_file", args.put("path", "notes/todo.md").put("content", "任务"))
+                }
+                else -> {
+                    assertEquals("created", lastOutput(body).getString("status"))
+                    done()
+                }
+            }
+        }) {
+            operations++
+            val file = it as DeviceAction.Write
+            outcome(if (file is DeviceAction.MakeFolder) "folder_created" else "created", file.path)
+        }
+        assertEquals(2, operations)
+        assertEquals(4, calls)
+    }
+
+    @Test fun organizeDownloadsWithFileReceipts() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("downloads").toFile()
+        try {
+            val root = FileRoot(android.content.ContextWrapper(null), dir, "测试", shared = false)
+            root.mkdir("Download")
+            root.mkdir("Documents")
+            root.create("Download/a.pdf", "a")
+            root.create("Download/b.PDF", "b")
+            root.create("Download/keep.txt", "保留")
+            var step = 0
+            fun args(path: String) = JSONObject().put("scope", "device").put("path", path)
+            runAgent("chat", JSONObject("""{"messages":[]}"""), { body ->
+                when (++step) {
+                    1 -> fileCall(step, "search_files", args("Download").put("type", "document").put("query", ".pdf"))
+                    2 -> {
+                        assertEquals(2, lastOutput(body).getJSONArray("matches").length())
+                        fileCall(step, "make_folder", args("Documents/PDF"))
+                    }
+                    3, 4 -> {
+                        assertEquals(if (step == 3) "folder_created" else "moved", lastOutput(body).getString("status"))
+                        val name = if (step == 3) "a.pdf" else "b.PDF"
+                        fileCall(step, "move_file", args("Download/$name").put("to", "Documents/PDF/$name"))
+                    }
+                    else -> {
+                        assertEquals("moved", lastOutput(body).getString("status"))
+                        done()
+                    }
+                }
+            }) { action ->
+                assertTrue(AccessMode.FULL.allows(action))
+                root.run(action as DeviceAction.Files, null)
+            }
+            assertEquals(5, step)
+            assertEquals("a", File(dir, "Documents/PDF/a.pdf").readText())
+            assertEquals("b", File(dir, "Documents/PDF/b.PDF").readText())
+            assertEquals(listOf("keep.txt"), File(dir, "Download").list()?.toList())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun deniedStorageForcesTextAndRejectsMoreTools() = runBlocking {
+        var calls = 0
+        var operations = 0
+        val result = runCatching {
+            runAgent("chat", JSONObject("""{"messages":[]}"""), { body ->
+                if (++calls == 2) {
+                    assertEquals("none", body.getString("tool_choice"))
+                    assertEquals("no_access", lastOutput(body).getString("error"))
+                }
+                fileCall(calls, "search_files",
+                    JSONObject("""{"scope":"device","path":"","query":"qqmusic","type":"folder"}"""))
+            }) { action ->
+                operations++
+                assertEquals(DeviceAction.FindFiles(Scope.DEVICE, "", "qqmusic", FileKind.FOLDER), action)
+                val prompt = ToolPrompt(action, Provider.DEEPSEEK, needsAccess = true)
+                prompt.confirm()
+                assertFalse(prompt.answer.isCompleted)
+                JSONObject().put("error", "no_access")
+            }
+        }
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(1, operations)
+        assertEquals(2, calls)
+    }
+
+    @Test fun stopPreventsNextInference() = runBlocking {
+        var calls = 0
+        val job = launch {
+            runAgent("chat", JSONObject("""{"messages":[]}"""), {
+                calls++
+                call("first")
+            }) {
+                cancel()
+                JSONObject()
+            }
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(1, calls)
+    }
+
+    @Test fun deniedChangesRequireTextOnly() = runBlocking {
         for (name in listOf("overwrite_text_file", "move_file", "delete_file")) {
             var calls = 0
-            var operations = 0
-            runAgent("chat", JSONObject("""{"messages":[]}"""), {
-                check(++calls == 1)
-                val response = call("edit")
-                val tool = response.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
-                    .getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function")
-                val args = JSONObject().put("name", "check.txt")
-                if (name == "overwrite_text_file") args.put("content", "新内容")
-                tool.put("name", name).put("arguments", args.toString())
-                response
-            }, { action ->
-                assertTrue(action is DeviceAction.Existing)
-                val prompt = ToolPrompt(action, Provider.DEEPSEEK)
-                prompt.confirm(null, null)
-                assertFalse(prompt.answer.isCompleted)
-                prompt.answer.complete(false)
-                assertFalse(prompt.answer.await())
-                operations++
-                JSONObject().put("status", "denied")
-            })
-            assertEquals(1, calls)
-            assertEquals(1, operations)
+            val args = JSONObject().put("scope", "workspace").put("path", "check.txt")
+            if (name == "overwrite_text_file") args.put("content", "新内容")
+            if (name == "move_file") args.put("to", "b.txt")
+            runAgent("chat", JSONObject("""{"messages":[]}"""), { body ->
+                if (++calls == 1) fileCall(calls, name, args) else {
+                    assertEquals("none", body.getString("tool_choice"))
+                    assertEquals("permission_denied", lastOutput(body).getString("error"))
+                    done()
+                }
+            }) { action ->
+                if (action is DeviceAction.Existing) {
+                    val prompt = ToolPrompt(action, Provider.DEEPSEEK)
+                    prompt.confirm()
+                    assertFalse(prompt.answer.isCompleted)
+                }
+                JSONObject().put("error", "permission_denied")
+            }
+            assertEquals(2, calls)
         }
     }
 

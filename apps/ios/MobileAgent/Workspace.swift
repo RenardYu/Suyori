@@ -166,15 +166,17 @@ final class Workspace: ObservableObject {
     @Published private var folders = [Draft: LocalFolder]()
     var folder: LocalFolder {
         get { folders[draftKey] ?? engine.defaultFolder }
+        // 回复期间不能更换工作区，工具调用的相对路径始终指向同一根目录。
         set {
-            let selecting = prompt != nil || searchPrompt?.action.photos == false
-            guard !busy, !writing, !waiting || (selecting && active?.thread == current) else { return }
+            guard !busy, !writing, !waiting else { return }
             if folder != newValue { mode = .ask }
             folders[draftKey] = newValue == engine.defaultFolder ? nil : newValue
-            if let search = searchPrompt, search.hits != nil, search.folder != newValue {
-                resolveSearch(search, allow: false)
-            }
         }
+    }
+
+    // 任务所属对话的工作区，不随当前显示的对话变化。
+    private func root(of job: Job) -> LocalFolder {
+        folders[job.kind == .chat ? .chat(job.thread) : .work(job.thread)] ?? engine.defaultFolder
     }
 
     func resetFolder() { folder = engine.defaultFolder }
@@ -184,7 +186,7 @@ final class Workspace: ObservableObject {
     func resolveSearch(_ request: SearchPrompt, allow: Bool, selected: Set<Int> = []) {
         guard request.id == searchPrompt?.id, active?.thread == current, !busy, waiting, !writing else { return }
         if allow, let hits = request.hits {
-            guard hits.accepts(selected), request.action.photos || request.folder == folder else { return }
+            guard hits.accepts(selected) else { return }
             writing = true
         }
         searchPrompt = nil
@@ -194,25 +196,14 @@ final class Workspace: ObservableObject {
 
     @Published private(set) var prompt: FilePrompt?
     @Published private(set) var writing = false
-    private struct Approval {
-        let folder: LocalFolder
-        var review: LocalFolder.Review?
-        var destination: LocalFolder?
-    }
-    private var decision: CheckedContinuation<Approval?, Never>?
+    private var decision: CheckedContinuation<Bool, Never>?
 
-    func resolve(_ request: FilePrompt, allow: Bool, review: LocalFolder.Review? = nil,
-                 destination: LocalFolder? = nil) {
+    func resolve(_ request: FilePrompt, allow: Bool) {
         guard request.id == prompt?.id, active?.thread == current, !busy, waiting else { return }
-        var approval: Approval?
-        if allow {
-            guard !request.action.existing || review?.source == folder,
-                  request.action != .move || destination != nil else { return }
-            approval = Approval(folder: folder, review: review, destination: destination)
-        }
-        writing = request.action.writes
+        // 批准写入后立即锁定，执行完成前不能取消或更换工作区。
+        writing = allow && request.action.writes
         prompt = nil
-        decision?.resume(returning: approval)
+        decision?.resume(returning: allow)
         decision = nil
     }
 
@@ -286,7 +277,7 @@ final class Workspace: ObservableObject {
                 searchDecision?.resume(returning: nil)
                 searchDecision = nil
                 prompt = nil
-                decision?.resume(returning: nil)
+                decision?.resume(returning: false)
                 decision = nil
                 waiting = false
             }
@@ -368,7 +359,7 @@ extension Workspace {
         begin(id)
     }
 
-    private func search(_ action: LocalSearch, job: Job, provider: Provider) async throws -> Data {
+    private func search(_ action: LocalSearch, job: Job) async throws -> Data {
         func ask(_ request: SearchPrompt) async throws -> Set<Int>? {
             try Task.checkCancellation()
             let answer = await withCheckedContinuation { continuation in
@@ -386,35 +377,79 @@ extension Workspace {
             default: "未完成"
             }
             try await record(job.id, label + " · " + action.label)
-            let command: [String: Any] = ["v": 1, "op": "search_result", "id": job.id, "photos": action.photos,
+            let command: [String: Any] = ["v": 1, "op": "search_result", "id": job.id, "photos": true,
                                           "status": status, "count": count, "partial": partial]
             _ = try await engine.execute(JSONSerialization.data(withJSONObject: command))
             return Data()
         }
 
-        while true {
-            if current != job.thread || mode != .full {
-                guard try await ask(SearchPrompt(action: action, folder: folder, hits: nil)) != nil else {
-                    return try await finish("denied")
-                }
+        if current != job.thread || mode != .full {
+            guard try await ask(SearchPrompt(action: action, hits: nil)) != nil else {
+                return try await finish("denied")
             }
-            // 等待授权时可能切换会话，不能借用其他会话的工作区。
-            guard current == job.thread else { return try await finish("denied") }
-            let root = folder
-            let hits: SearchHits
-            do { hits = try await action.find(in: root, provider: provider) }
-            catch is CancellationError { throw CancellationError() }
-            catch CocoaError.fileReadNoPermission { return try await finish("no_access") }
-            catch { return try await finish("unavailable") }
-            if action.photos && hits.count == 0 { return try await finish("viewed", partial: hits.partial) }
-            let review = SearchPrompt(action: action, folder: root, hits: hits)
-            let chosen = try await ask(review)
-            if !action.photos && folder != root { continue }
-            guard let chosen else { return try await finish("viewed", count: hits.count, partial: hits.partial) }
-            let status = await hits.delete(chosen, provider: provider)
-            return try await finish(status, count: status == "deleted" ? chosen.count : 0)
         }
+        guard current == job.thread else { return try await finish("denied") }
+        let hits: SearchHits
+        do { hits = try await action.find() }
+        catch is CancellationError { throw CancellationError() }
+        catch CocoaError.fileReadNoPermission { return try await finish("no_access") }
+        catch { return try await finish("unavailable") }
+        if hits.count == 0 { return try await finish("viewed", partial: hits.partial) }
+        guard let chosen = try await ask(SearchPrompt(action: action, hits: hits)) else {
+            return try await finish("viewed", count: hits.count, partial: hits.partial)
+        }
+        let status = await hits.delete(chosen)
+        return try await finish(status, count: status == "deleted" ? chosen.count : 0)
     }
+
+    // 执行一次文件工具：必要时留快照、按权限模式自动批准或询问，再在后台执行。
+    private func operate(_ proposal: FilePrompt, job: Job) async throws -> FileReceipt {
+        defer { writing = false }
+        guard proposal.scope == "workspace" else { return FileReceipt(error: .unsupported) }
+        var request = proposal
+        if request.action.reviewed {
+            let target = request
+            let snapshot = await Task.detached { () -> Result<LocalFolder.Review, FileFailure> in
+                do { return .success(try target.folder.review(target)) }
+                catch { return .failure(FileFailure(error)) }
+            }.value
+            try Task.checkCancellation()
+            switch snapshot {
+            case .success(let review): request.review = review
+            case .failure(let failure): return FileReceipt(error: failure)
+            }
+        }
+        let allowed: Bool
+        if current == job.thread, mode.allows(request.action) {
+            allowed = true
+            writing = request.action.writes
+        } else {
+            let question = request
+            allowed = await withCheckedContinuation { continuation in
+                prompt = question
+                decision = continuation
+            }
+        }
+        try Task.checkCancellation()
+        guard allowed else { return FileReceipt(error: .permissionDenied) }
+        let ready = request
+        let work = Task.detached { ready.folder.perform(ready) }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
+    private func outcome(_ receipt: FileReceipt, _ request: FilePrompt) -> String {
+        let word = switch receipt.error {
+        case nil: "已完成"
+        case "permission_denied"?: "已拒绝"
+        case "exists"?, "changed"?: "已跳过"
+        default: "未完成"
+        }
+        let counted = receipt.error == nil && (request.action == .list || request.action == .search)
+        return word + " · " + request.label + (counted ? "（\(receipt.count ?? 0) 项）" : "")
+    }
+
+    // 与 Rust AGENT_STEPS 一致。
+    static let steps = 16
 
     private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String) async throws -> Data {
         let responses = api == "responses"
@@ -424,6 +459,14 @@ extension Workspace {
               var input = request[key] as? [[String: Any]] else { throw invalid }
         var calls = Set<String>()
         var actions = Set<String>()
+        // 把工具输出接回对话；用满步数后只允许文字回答。
+        func reply(_ items: [[String: Any]], _ call: String, _ output: String) {
+            input.append(contentsOf: items)
+            input.append(responses ? ["type": "function_call_output", "call_id": call, "output": output]
+                                   : ["role": "tool", "tool_call_id": call, "content": output])
+            request[key] = input
+            if calls.count >= Self.steps { request["tool_choice"] = "none" }
+        }
         while true {
             try Task.checkCancellation()
             let stream = WorkStream(api: api)
@@ -438,78 +481,32 @@ extension Workspace {
             try Task.checkCancellation()
             let final = request["tool_choice"] as? String == "none"
             if step["done"] as? Bool == true {
-                guard !final || step["question"] as? Bool != true else { throw invalid }
+                if step["question"] as? Bool == true {
+                    guard !final, let call = step["callId"] as? String, calls.insert(call).inserted else { throw invalid }
+                }
                 return data
             }
             guard !final, active?.id == job.id, !busy, waiting,
-                  let call = step["callId"] as? String, calls.insert(call).inserted, calls.count <= 3,
-                  let tool = step["name"] as? String, let rawArgs = step["args"] as? [String: Any] else { throw invalid }
-            if let action = LocalSearch(tool: tool, args: rawArgs) {
-                return try await search(action, job: job, provider: provider)
+                  let call = step["callId"] as? String, calls.insert(call).inserted, calls.count <= Self.steps,
+                  let tool = step["name"] as? String, let args = step["args"] as? [String: Any] else { throw invalid }
+            // 同一工具和参数在一次发送内只执行一次；重复时不执行，回执 duplicate_call 并计入步数。
+            let signature = try JSONSerialization.data(withJSONObject: args, options: .sortedKeys)
+            if !actions.insert(tool + String(decoding: signature, as: UTF8.self)).inserted {
+                guard let items = step["items"] as? [[String: Any]] else { throw invalid }
+                reply(items, call, FileReceipt(error: .duplicateCall).output)
+                continue
             }
-            guard let action = FileAction(rawValue: tool),
-                  let args = step["args"] as? [String: String],
-                  let items = step["items"] as? [[String: Any]] else { throw invalid }
-            let name = args["name"] ?? ""
-            guard actions.insert(tool + "/" + name).inserted else { throw invalid }
-            let question = FilePrompt(action: action, name: name, content: args["content"] ?? "", provider: provider)
-            let approval: Approval?
-            if current == job.thread, mode.allows(action) {
-                approval = Approval(folder: folder)
-                writing = action.writes
-            } else {
-                approval = await withCheckedContinuation { continuation in
-                    prompt = question
-                    decision = continuation
-                }
+            if let action = LocalSearch(tool: tool, args: args) {
+                return try await search(action, job: job)
             }
+            guard let items = step["items"] as? [[String: Any]],
+                  let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else { throw invalid }
+            let receipt = try await operate(proposal, job: job)
             try Task.checkCancellation()
-            if action.writes {
-                var status = "denied"
-                if let approval {
-                    status = await Task.detached {
-                        do {
-                            if action == .create {
-                                return try approval.folder.create(name, content: question.content)
-                            }
-                            guard let review = approval.review else { return "denied" }
-                            return try approval.folder.change(question, review: review, destination: approval.destination)
-                        } catch { return "unverified" }
-                    }.value
-                }
-                let result: String
-                switch status {
-                case "created", "overwritten", "moved", "deleted": result = "已完成"
-                case "denied": result = "已拒绝"
-                case "exists", "changed": result = "已跳过"
-                default: result = "未完成"
-                }
-                try await record(job.id, result + " · " + question.label)
-                let command: [String: Any] = ["v": 1, "op": "file_result", "id": job.id, "name": name, "status": status]
-                _ = try await engine.execute(JSONSerialization.data(withJSONObject: command))
-                return Data()
-            }
-            var receipt: [String: Any] = ["error": "permission_denied"]
-            if let selected = approval?.folder {
-                do {
-                    if action == .list {
-                        let files = try await Task.detached { try selected.entries() }.value
-                        receipt = ["entries": files.prefix(100).map { ["name": $0.name, "directory": $0.directory] as [String: Any] },
-                                   "truncated": files.count > 100]
-                    } else {
-                        receipt = ["text": try await Task.detached { try selected.read(name) }.value]
-                    }
-                } catch { receipt = ["error": "unavailable"] }
-            }
-            try Task.checkCancellation()
-            let status = approval == nil ? "已拒绝" : (receipt["error"] == nil ? "已完成" : "未完成")
-            try await record(job.id, status + " · " + question.label)
-            let output = String(decoding: try JSONSerialization.data(withJSONObject: receipt), as: UTF8.self)
-            input.append(contentsOf: items)
-            input.append(responses ? ["type":"function_call_output", "call_id":call, "output":output]
-                                   : ["role":"tool", "tool_call_id":call, "content":output])
-            request[key] = input
-            if calls.count == 3 || receipt["error"] != nil { request["tool_choice"] = "none" }
+            try await record(job.id, outcome(receipt, proposal))
+            reply(items, call, receipt.output)
+            // 被拒绝后只允许文字回答。
+            if receipt.error == "permission_denied" || receipt.error == "no_access" { request["tool_choice"] = "none" }
         }
     }
 }

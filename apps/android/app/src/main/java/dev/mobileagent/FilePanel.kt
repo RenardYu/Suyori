@@ -1,5 +1,8 @@
 package dev.mobileagent
 
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -55,7 +58,7 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
-            message = if (entry != null) "只能预览 32 KiB 以内的 UTF-8 文本，请检查文件和权限。" else "无法读取，请重新选择文件夹。"
+            message = if (entry != null) "只能预览 64 KiB 以内的 UTF-8 文本，请检查文件和权限。" else "无法读取，请重新选择文件夹。"
         }
     }
     ModalBottomSheet(onDismissRequest = close, containerColor = Color.White,
@@ -70,7 +73,7 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
                 TextButton(close) { Text("完成") }
             }
             if (entry == null) {
-                Text(if (folder.isDefault) "这里只显示 Suyori 保存的文件。查找手机文件可选择文件夹，查找相册照片可直接在对话里说。"
+                Text(if (folder.isDefault) "这里是 Suyori 自己的文件。要找手机里的音乐、下载或文档，直接在对话里说，开启「所有文件访问权限」后会在整个手机存储中查找。"
                     else "此文件夹仅用于这段对话，重启后恢复默认工作区。", color = quiet, fontSize = 14.sp)
                 Row {
                     FolderPicker(store)
@@ -96,89 +99,103 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
     }
 }
 
+// 开启所有文件访问权限。Android 11 起跳转系统设置，旧版本申请读写存储权限。
+@Composable
+internal fun rememberStorageAccess(onResult: (Boolean) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        onResult(StorageAccess.allFiles(context))
+    }
+    val legacy = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        onResult(StorageAccess.allFiles(context))
+    }
+    return {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) settings.launch(StorageAccess.settings(context)) else legacy.launch(StorageAccess.legacy)
+        } catch (_: android.content.ActivityNotFoundException) {
+            try {
+                if (Build.VERSION.SDK_INT >= 30) settings.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                else onResult(false)
+            }
+            catch (_: Exception) { onResult(false) }
+        }
+    }
+}
+
 @Composable
 internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceAction.Files) {
-    val folder = store.folder
-    val resolver = LocalContext.current.contentResolver
-    var review by remember(prompt, folder) { mutableStateOf<FileReview?>(null) }
-    var error by remember(prompt, folder) { mutableStateOf<String?>(null) }
-    var destination by remember(prompt, folder) { mutableStateOf<LocalFolder?>(null) }
-    var locate by remember(prompt, folder) { mutableStateOf(action !is DeviceAction.Delete || store.mode == AccessMode.FULL) }
-    if (!locate) {
-        Text("允许查找「" + (action as DeviceAction.Delete).name + "」？", fontWeight = FontWeight.SemiBold)
-        Text("仅在「" + folder.title + "」中查找，删除前会再问你。", color = quiet)
-        Row {
-            Button({ locate = true }) { Text("允许查找") }
-            TextButton({ prompt.answer.complete(false) }) { Text("不查找") }
-            FolderPicker(store)
-        }
-        return
-    }
-    LaunchedEffect(prompt, folder) {
-        if (action !is DeviceAction.Existing) return@LaunchedEffect
-        try {
-            review = withContext(Dispatchers.IO) { folder.review(resolver, action) }
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) {
-            error = if (action is DeviceAction.Overwrite) "请检查文件名和写入权限。仅支持 32 KiB 以内的 UTF-8 文本。"
-                else "没有找到可操作的文件，请检查文件夹和权限。"
+    val context = LocalContext.current
+    val requestAccess = rememberStorageAccess { granted ->
+        if (store.tool === prompt) {
+            prompt.permissionDenied = !granted
+            prompt.answer.complete(granted)
         }
     }
+    val media = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (store.tool === prompt) {
+            prompt.permissionDenied = action !is DeviceAction.FindFiles || !MediaIndex.available(context, action.kind)
+            prompt.answer.complete(!prompt.permissionDenied)
+        }
+    }
+    val model = prompt.provider.label
     Text(action.label + "？", fontWeight = FontWeight.SemiBold)
-    Text("工作区  " + folder.title, color = quiet)
-    if (action is DeviceAction.Existing && review == null) {
-        Text(error ?: "正在核对文件…", color = quiet)
-    }
+    Text(prompt.place + if (action.path.isEmpty()) "" else "  /  " + action.path, color = quiet, fontSize = 13.sp,
+        maxLines = 3, overflow = TextOverflow.Ellipsis)
     when (action) {
+        is DeviceAction.FindFiles -> Text("在子文件夹中查找，把最多 100 条匹配项的路径、大小和修改时间发给 $model。",
+            color = quiet, fontSize = 13.sp)
+        is DeviceAction.ListFiles -> Text("把这个文件夹中最多 200 项的名称、大小和修改时间发给 $model。",
+            color = quiet, fontSize = 13.sp)
+        is DeviceAction.ReadFile -> Text("把文件开头最多 64 KiB 的正文发给 $model。", color = quiet, fontSize = 13.sp)
         is DeviceAction.CreateFile -> {
             FileText(action.content)
-            Text("只新建文件，不覆盖同名文件。", color = quiet, fontSize = 13.sp)
+            Text("只新建，不覆盖同名文件。", color = quiet, fontSize = 13.sp)
         }
+        is DeviceAction.MakeFolder -> Text("在上一级文件夹中新建这个文件夹。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.Move -> Text("移到「" + action.to + "」。遇到同名项目会停止，不覆盖。", color = quiet, fontSize = 13.sp)
         is DeviceAction.Overwrite -> {
-            review?.original?.let {
+            prompt.snapshot?.original?.let {
                 Text("原文（仅本机预览）", color = quiet)
                 FileText(it)
             }
             Text("覆盖后", color = quiet)
             FileText(action.content)
         }
-        is DeviceAction.Delete -> {
-            Text("删除后可能无法恢复。", color = MaterialTheme.colorScheme.error)
-        }
-        is DeviceAction.Move -> if (review != null) {
-            val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-                if (uri != null) destination = runCatching { LocalFolder.selected(uri) }.getOrNull()
-            }
-            TextButton({
-                try { picker.launch(destination?.pickerUri ?: folder.pickerUri) }
-                catch (_: android.content.ActivityNotFoundException) { store.error = "系统文件选择器不可用" }
-            }) { Text(destination?.let { "移至  " + it.title + "  ›" } ?: "选择目标文件夹") }
-            Text("保留原文件名，遇到同名文件会停止。", color = quiet, fontSize = 13.sp)
-        }
-        else -> Text("将" + (if (action is DeviceAction.ReadFile) "文件正文" else "最多 100 项名称及类型") +
-            "发送给 " + prompt.provider.label + " 继续回答。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.Delete -> Text(if (prompt.snapshot?.directory == true) "删除这个空文件夹。" else "删除后可能无法恢复。",
+            color = MaterialTheme.colorScheme.error)
     }
-    val ready = (action !is DeviceAction.Existing || review != null) &&
-        (action !is DeviceAction.Move || destination != null)
-    val destructive = action is DeviceAction.Delete || action is DeviceAction.Overwrite
+    if (prompt.needsAccess) {
+        Text("需要在系统设置中开启「所有文件访问权限」，Suyori 才能在手机存储中查找和整理文件。" +
+            if (action is DeviceAction.FindFiles) "也可以只允许查找系统媒体库中的音乐、照片和视频。" else "",
+            color = quiet, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button({ requestAccess() }) { Text("去开启") }
+            if (action is DeviceAction.FindFiles) TextButton({
+                if (MediaIndex.available(context, action.kind)) prompt.answer.complete(true)
+                else try { media.launch(MediaIndex.permissions) }
+                catch (_: Exception) { prompt.permissionDenied = true; prompt.answer.complete(false) }
+            }) { Text("仅媒体文件") }
+            TextButton({ prompt.answer.complete(false) }) { Text("不允许") }
+        }
+        return
+    }
+    val destructive = action is DeviceAction.Existing
     val accept = when (action) {
-        is DeviceAction.CreateFile -> "新建文件"
+        is DeviceAction.CreateFile, is DeviceAction.MakeFolder -> "新建"
         is DeviceAction.Delete -> "确认删除"
-        is DeviceAction.Move -> "移到这里"
+        is DeviceAction.Move -> "移动"
         is DeviceAction.Overwrite -> "覆盖文件"
         is DeviceAction.ReadFile -> "发送正文"
-        DeviceAction.ListFiles -> "发送列表"
+        is DeviceAction.ListFiles -> "发送列表"
+        is DeviceAction.FindFiles -> "允许查找"
     }
     val decline = if (action is DeviceAction.Write) "不" + action.verb else "不发送"
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Button({
-            if (store.tool === prompt && store.folder == folder) prompt.confirm(review, destination)
-        }, enabled = ready, colors = if (destructive) ButtonDefaults.buttonColors(
+        Button({ if (store.tool === prompt) prompt.confirm() }, colors = if (destructive) ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.buttonColors()) {
             Text(accept)
         }
         TextButton({ prompt.answer.complete(false) }) { Text(decline) }
-        FolderPicker(store)
     }
 }
 

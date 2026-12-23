@@ -17,17 +17,18 @@ enum AccessMode: String, CaseIterable {
     }
     var detail: String {
         switch self {
-        case .ask: "查找照片、查看或更改文件前都问我。"
-        case .assisted: "自动把文件名和类型发给模型，其他操作先问我。"
-        case .full: "自动查找照片和文件，可发送工作区文本给模型并新建 TXT。"
+        case .ask: "查找照片，查找、读取或更改文件前都问我。"
+        case .assisted: "自动查找和列出工作区文件，读取和更改前先问我。"
+        case .full: "自动查找照片，自动查找、读取、新建和移动工作区文件。覆盖和删除仍要确认。"
         }
     }
 
+    // 查找和列表可帮我批准；读取、新建、建文件夹和移动仅完全访问自动；覆盖和删除始终确认。
     func allows(_ action: FileAction) -> Bool {
         switch action {
-        case .list: self != .ask
-        case .read, .create: self == .full
-        case .move, .delete, .overwrite: false
+        case .list, .search: self != .ask
+        case .read, .create, .folder, .move: self == .full
+        case .overwrite, .delete: false
         }
     }
 }
@@ -60,7 +61,7 @@ struct AccessSheet: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(store.waiting || store.busy).accessibilityIdentifier("mode-" + mode.rawValue)
                 }
-                Text("仅限已授权的相册和工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。")
+                Text("仅限已授权的相册和工作区。覆盖和删除始终要你确认。切换对话、工作区或重启后恢复逐次询问。")
                     .font(.footnote).foregroundStyle(.secondary).padding(12)
             }.padding(16)
         }.presentationDetents([.height(420), .large]).presentationDragIndicator(.visible)
@@ -68,7 +69,7 @@ struct AccessSheet: View {
                 Button("取消", role: .cancel) {}
                 Button("允许", role: .destructive) { store.setAccess(.full); dismiss() }
             } message: {
-                Text("可自动查找已授权的照片和工作区文件，发送工作区名称和文本给模型并新建 TXT。照片只在本机预览，删除始终单独确认。")
+                Text("可自动查找和读取工作区文件并发给模型，也可自动新建文件、建文件夹和移动。覆盖和删除始终单独确认，照片只在本机预览。")
             }
     }
 }

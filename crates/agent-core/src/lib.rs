@@ -72,7 +72,8 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
             text,
             label,
         } => {
-            if index >= 3
+            // 每次工具调用记一行，另留一行给相册查找等直接结束的操作。
+            if index > provider::AGENT_STEPS
                 || text.len() > 65536
                 || label.is_empty()
                 || label.len() > 1024

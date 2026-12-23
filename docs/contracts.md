@@ -11,10 +11,10 @@
 | start | goal、model、kind、provider、grant、stream、thread、replace、agent、platform（可选） | kind 默认 work。model 为空时拒绝创建。联网必须提供 grant，进入 planning 后返回一次 request |
 | photo_count | kind、goal、thread、replace、limited、days | 原生本机按天计数，写入一条只读回答，不生成联网请求 |
 | agent_frame | api、seq、frame、state（首帧省略） | 工作模式按单次推理从 1 计数，在内存返回 state 和公开 delta，终帧返回 response。无数据库操作 |
-| inspect | api、response | 校验完整模型回复。done 为真时结束本轮推理，否则返回调用 ID、回传项、工具名及参数，仍须宿主授权 |
-| progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 3 行。提交后返回 recorded |
-| search_result | id、photos、status、count、partial | 记录本机查找或删除的汇总，结束本轮，不再次请求模型 |
-| file_result | id、name、status | 宿主核验变更后结束当前 Agent 轮次，重复回调无效。结果码见下文 |
+| inspect | api、response | 校验完整模型回复。done 为真时结束本轮推理，追问同时返回 callId 用于查重。done 为假时返回调用 ID、回传项、工具名及参数，仍须宿主授权 |
+| progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 17 行（0–16）。提交后返回 recorded |
+| search_result | id、photos、status、count、partial | 记录本机相册查找或删除的汇总，结束本轮，不再次请求模型 |
+| file_result | id、name、status | 旧版宿主核验变更后结束当前 Agent 轮次，重复回调无效。构建 14 起文件变更回执直接交回模型，不再调用 |
 | event | id、seq、frame | 只处理启用 stream 的 planning，校验顺序后更新预览或完成任务 |
 | complete | id, response, failure（可选） | 只接受 planning 的回调。有效文本回复进入 saved，有效工作提案进入 review，网络失败传 null，无效提案或 null 进入 failed |
 | approve | id | 只允许 review → saved。在同一事务中将 draft 移到 artifact |
@@ -32,26 +32,36 @@
 点「＋」后可选择两种独立操作。
 
 - **添加文件**只读取系统选择器返回的文件。支持一条消息带文字和最多 4 个文件，合计不超过 8 MiB。单个 UTF-8 文本上限 128 KiB，也可发送 PNG、JPEG、WebP。PDF 限 OpenAI。图片和 PDF 需要所选模型支持。服务协议见 [OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs) 和 [DeepSeek 消息格式](https://api-docs.deepseek.com/api/create-chat-completion/)。
-- **工作区**默认使用本机应用私有的 workspace 目录，独立于附件和数据库。未指定目录的对话共用默认工作区，清空对话不会删除其中的文件。通过「＋」→「工作区」→「选择文件夹」为当前对话单独指定系统目录。进入子目录会切换操作范围，点「恢复默认」可切回。重启应用后所有对话回到默认工作区，外部目录需重新选择。模型不能提供路径，移动的目标文件夹由用户另选。文件提供方可能连接云盘。
+- **工作区**默认使用本机应用私有的 workspace 目录，独立于附件和数据库，支持子文件夹。未指定目录的对话共用默认工作区，清空对话不会删除其中的文件。通过「＋」→「工作区」→「选择文件夹」为当前对话单独指定系统目录。进入子目录会切换操作范围，点「恢复默认」可切回。重启应用后所有对话回到默认工作区，外部目录需重新选择。工具执行期间不能切换工作区。文件提供方可能连接云盘。
+- **手机存储**（仅 Android）是共享存储根目录，含 Download、Music、Documents、DCIM 和 qqmusic 等应用文件夹。用户在「操作权限」页或工具提示中开启系统的[所有文件访问权限](https://developer.android.com/training/data-storage/manage-all-files)后可读写。Android 10 及以下使用旧版存储读写权限。未开启时，查找可退回系统媒体库，仅含音频、图片和视频且只读。Android/data 和 Android/obb 始终跳过。
 
 | 操作权限 | 自动执行 | 需要确认 |
 | --- | --- | --- |
-| 请求批准（默认） | 无 | 所有文件工具 |
-| 帮我批准 | 列出工作区直接子项并发送名称和类型 | 本机搜索、读正文、新建、移动、覆盖、删除 |
-| 完全访问权限 | 本机查找文件和照片，向模型发送工作区名称、类型及文本，新建 TXT | 移动、覆盖、删除 |
+| 请求批准（默认） | 无 | 所有文件工具和相册查找 |
+| 帮我批准 | 工作区内 list_files、search_files，发送名称、大小和修改时间 | 手机存储内的列出和查找、读正文、新建、移动、覆盖、删除、相册查找 |
+| 完全访问权限 | 两种范围内的列出、查找、读正文、新建文本、新建文件夹、移动或重命名，相册查找 | 覆盖、删除 |
 
-自动查找仅限当前工作区及其子目录、系统允许访问的相册。切换对话、目录、模型或重启时恢复「请求批准」。系统授权始终由用户完成。Android 的电量、存储空间、打开设置和向模型返回相册统计仍需单独批准。点击发送即同意把本条文字和主动添加的附件发送给所选模型，不再弹出文件工具确认菜单。
+自动执行仅限当前工作区、已开启的手机存储和系统允许访问的相册。切换对话、目录、模型或重启时恢复「请求批准」。系统授权始终由用户完成，缺少所有文件访问权限时，工具提示同时展示具体操作和「去开启」，开启后视为同意该次调用，覆盖和删除仍单独确认。Android 的电量、存储空间、打开设置和向模型返回相册统计仍需单独批准。点击发送即同意把本条文字和主动添加的附件发送给所选模型。
 
 未发送的附件快照按会话暂存在内存中。发送时原生端在应用私有的 attachments 目录按轮次和随机子目录归档副本，不上传到中转服务器。SQLite 的 goal 只附加文件名。原生端将文件内容放入本轮最后一条用户消息，模型工具回合可能重复携带。追问不自动重新附加文件，但会话历史可能包含文件名和模型引用的片段。清空历史会移除本机附件副本，不影响原件。
 
-### 查找与删除（构建 13）
+### 本机 Agent 模式（构建 14）
 
-直接说「帮我删除今天的照片」或「找一下文件名里有发票的 PDF」。模型提出查找，系统授权和应用内批准分别检查。请求批准和帮我批准会在输入框上方询问「允许查找」。完全访问权限跳过这一步，仍需手机系统授权。默认工作区只包含 Suyori 自己的文件，可在查找菜单中直接选择手机文件夹。相册单独授权，无需切换工作区。
+模型像在代码仓库里一样处理手机文件：自己查找、列目录、读正文，再按用户要求新建、移动、覆盖或删除。直接说「我 QQ 音乐下载的歌在哪」，模型会在手机存储中按名称和类型查找，再用相对路径回答，不再要求用户先选文件夹。
 
-- 查找结果在本机展示，文件名、子目录、缩略图和系统标识不作为搜索工具回执发送。用户输入、主动添加的附件与对话中保存的数量摘要遵循正常会话规则。不会自动判断照片重复、模糊或是否值得删除。
-- 普通文件按名称片段匹配，最多遍历 128 个文件夹，检查 5000 个可见条目，最多显示 100 个匹配文件。点某项「删除…」后核对目录和名称，点「确认删除」才执行，原件可能无法恢复。单独点名删除时也按权限先查找再确认。搜索时选定的文件与操作前的快照不一致就停止。
+- 工具参数都带 scope 和 path。workspace 为当前对话工作区，device 为 Android 手机存储。iOS 的工具定义只含 workspace，收到 device 时返回 unsupported。path 是相对于范围根目录、用 / 分隔的路径，空串表示根目录，最多 32 段、1024 字节。每段须是可见名称，不允许绝对路径、..、隐藏项、控制字符和双向覆盖字符。Rust 和宿主各校验一次，宿主逐段拒绝符号链接。根目录在每次调用开始时于主线程固定。
+- 列出、查找、读取和变更的回执都交回模型，进入下一次推理。一次发送最多 16 次工具调用，第 16 次后或收到 permission_denied、no_access 时要求模型用文字结束。完全相同的调用不重复执行，返回 duplicate_call。每次调用记一行 activity，查找行只显示数量。
+- 查找按名称片段不区分大小写匹配文件和文件夹，广度优先。手机存储最多检查 20000 项、进入 2000 个文件夹，工作区和所选目录为 5000 项、256 个文件夹，最多返回 100 条。type 的 audio、image、video、document 按扩展名判断，audio 含 mflac、qmc、kgm、ncm 等音乐应用格式。媒体库退回时同时匹配文件名和所在路径，source 为 media_index。
+- 覆盖和删除先在本机取快照（身份、大小、修改时间，覆盖含原文），确认后执行前再次比对，不一致返回 changed。删除只接受一个文件或空文件夹，含隐藏项的文件夹视为非空。移动不替换已有项目，所选目录内只请求提供方直接移动或重命名。手机存储中的变更完成后通知媒体库重新扫描。
+- 路径、大小、修改时间和正文只在本次内存中的工具回合使用，不写入 SQLite。最终回答可能引用路径并进入后续上下文。
+
+### 相册查找与删除
+
+直接说「帮我删除今天的照片」。模型调用 search_photos，系统授权和应用内批准分别检查。请求批准和帮我批准会在输入框上方询问「允许查找」。完全访问权限跳过这一步，仍需手机系统授权。
+
+- 照片结果在本机展示，缩略图和系统标识不作为工具回执发送。不会自动判断照片重复、模糊或是否值得删除。
 - 照片按本地自然日查找，默认不勾选，最多显示最近的 100 张。部分授权时只列可见照片。Android 按加入媒体库的日期，iOS 按创建日期。勾选后点删除按钮，复核所选标识和修改信息，再交给系统确认。Android 11 起使用 [MediaStore 回收站](https://developer.android.com/training/data-storage/shared/media#manage-groups-files)，Android 8–10 仅在相册中预览，可经授权的文件夹逐项删除。iOS 使用 [PhotoKit 照片变更请求](https://developer.apple.com/documentation/photos/phassetchangerequest)，删除可能同步到 iCloud。
-- search_result 的 photos 区分相册与目录。viewed 记录展示数和是否部分结果，trashed、deleted 分别记录移入回收站和已删除的数量。denied、no_access、unavailable、changed、unverified 分别表示取消、未授权、无法读取、目标变化和无法核验。系统返回成功后还会按所选标识核验，失败不重试。模型不能提交标识符、路径、选中项或批准状态。
+- search_result 的 photos 为 true。viewed 记录展示数和是否部分结果，trashed、deleted 分别记录移入回收站和已删除的数量。denied、no_access、unavailable、changed、unverified 分别表示取消、未授权、无法读取、目标变化和无法核验。系统返回成功后还会按所选标识核验，失败不重试。模型不能提交标识符、路径、选中项或批准状态。
 
 ### 会话和轮次
 
@@ -63,28 +73,29 @@ V4 记录没有 provider，首次追问要求模型 ID 一致，之后绑定该�
 
 ### 工具与追问
 
-start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios。核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多四次推理、三次串行操作。只有终帧通过 inspect 后，宿主才可展示授权提示。Agent 不声明或接受 save_checklist。
+start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios。核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多 17 次推理、16 次串行工具调用（Rust `provider::AGENT_STEPS`，两端同值）。只有终帧通过 inspect 后，宿主才可展示授权提示。Agent 不声明或接受 save_checklist。
 
 | 工具 | 参数与回执 |
 | --- | --- |
 | ask_user | question 最多 240 字，options 为 2 至 4 个互异的单行选项，每项最多 80 字。以 saved 结束当前轮，不占活动任务。原生菜单追加「自己输入」。下一次提问携带问题和选项，关闭菜单不发请求 |
-| search_files | query 为文件名片段，可空，不能包含路径。查找当前工作区和子目录，结果只在本机供选择 |
-| search_photos | days 为 1 至 31 的整数，offset 为结束日期距今天的天数（0 至 3650）。今天传 1 和 0，昨天传 1 和 1。结果只在本机供勾选 |
-| list_files | 空对象。只回传当前工作区前 100 个可见直接子项的名称、目录标记及是否截断 |
-| read_text_file | name 为当前目录的一个可见文件名。按照批准模式回传不超过 32 KiB 的 UTF-8 正文 |
-| create_text_file | name 为新 TXT 名称，content 为不超过 32 KiB 的文本。展示全部内容，确认新建后回读字节比对。结果由宿主直接结束本轮，不再调用模型 |
-| overwrite_text_file | name 为已存在的文本文件名，content 为完整新内容。原文和新内容均为 32 KiB 以内的 UTF-8 文本，核对原文后覆盖并回读 |
-| move_file | 只接收 name，移至用户选择的目标文件夹。保留原名，遇到重名停止，不递归移动目录 |
-| delete_file | 只接收 name，核对身份后删除一个普通文件，并再次检查目录 |
+| search_files | scope、path（可空）、query（名称片段，可空，不能含路径）、type（any、folder、audio、image、video、document）。回执 `{"matches":[{"path","directory","size","modified"}],"truncated","scanned","source"}`，source 为 files 或 media_index |
+| list_files | scope、path（可空）。回执最多 200 个可见直接子项 `{"path","entries":[{"name","directory","size","modified"}],"truncated"}`，文件夹在前 |
+| read_text_file | scope、path。回执 `{"path","text","size","truncated"}`，最多开头 64 KiB，截断时去掉末尾不完整的字符。二进制或无效 UTF-8 返回 not_text |
+| create_text_file | scope、path、content（不超过 64 KiB，不含 NUL）。任意扩展名，上一级须已存在，不覆盖，写入后回读比对 |
+| overwrite_text_file | scope、path、content。原文和新内容均为 64 KiB 以内的 UTF-8，确认时展示原文与新文，核对快照后覆盖并回读 |
+| make_folder | scope、path。新建一个文件夹，上一级须已存在 |
+| move_file | scope、path、to。to 为同一范围内含新名称的完整路径，可移动或重命名文件和文件夹。不能原地移动或移进自身，不替换已有项目 |
+| delete_file | scope、path。删除一个文件或空文件夹，始终确认，不递归 |
+| search_photos | days 为 1 至 31 的整数，offset 为结束日期距今天的天数（0 至 3650）。今天传 1 和 0，昨天传 1 和 1。结果只在本机供勾选，以 search_result 结束本轮 |
 | count_images | days 为 1 至 31 的整数。按本地自然日含今天，返回每日数量、入库时间口径和是否部分授权 |
 | device_status | metric 只接受 battery 或 storage，返回电量百分比或内部可用字节 |
 | open_settings | page 只接受 wifi、bluetooth、storage、app。只回报已请求打开或不可用，不确认修改 |
 
-后三项设备工具仅 Android 开放。目录仅在本次运行中选择。文件名最多 255 字节，不允许路径、隐藏文件、控制字符和双向覆盖字符。Android 从私有工作区或授权树中解析直接子项。外部文件仅在同一提供方内直接移动。将默认工作区中的 TXT 移到外部时，先新建并核对内容，再复核并移除源文件，中断可能保留两份。iOS 在作用域内协调读写，拒绝符号链接。系统权限和将数据发给模型的授权分开。工作流中的公开操作说明及短状态存入 activity，不将操作行、原始文件回执、推理或调用参数拼入下一轮。用户输入及回复中引用的内容仍会进入会话。
+后三项设备工具和 device 范围仅 Android 开放。所选目录仅在本次运行中有效。文件名每段最多 255 字节。查找片段最多 255 字节，可带一个前导点（如 .pdf），其余部分遵循文件名校验。列表和查找的 modified 采用本地时间 yyyy-MM-dd HH:mm，文件夹不带 size，提供方未知的元数据可省略。Android 的私有工作区和手机存储用普通文件接口，所选目录通过 [DocumentsContract](https://developer.android.com/reference/android/provider/DocumentsContract) 逐段解析。iOS 在作用域内协调读写，拒绝符号链接。系统权限和将数据发给模型的授权分开。工作流中的公开操作说明及短状态存入 activity，不将操作行、原始文件回执、推理或调用参数拼入下一轮。用户输入及回复中引用的内容仍会进入会话。
 
-文件变更由宿主提交 file_result。成功结果为 created、moved、deleted 或 overwritten。exists 表示重名，changed 表示确认期间文件已变化，denied 表示用户拒绝，unsupported 表示未执行，restored 表示写入失败后原内容仍在，unverified 表示结果不确定。所有状态均结束本轮，不自动重试。工作区的新建、覆盖、移动和删除只操作单个文件。相册可多选，单独走 search_result。
+文件变更成功时回执 `{"status":..,"path":..}`，status 为 created、overwritten、folder_created、moved（另带 to）或 deleted。失败回执 `{"error":..}`：permission_denied 表示用户拒绝，no_access 表示缺少系统权限，not_found、exists、changed、not_text、too_large、not_empty、unsupported、invalid 分别表示找不到、重名、确认期间已变化、非文本、超限、文件夹非空、提供方不支持和参数无效，restored 表示写入失败后原内容仍在，unverified 表示结果不确定，unavailable 表示无法读取。变更不自动重试，文件写入与 SQLite 无法原子提交。旧版 file_result 结果码保持不变：created、moved、deleted、overwritten、exists、changed、denied、unsupported、restored、unverified。相册可多选，单独走 search_result。
 
-Chat Completions 使用 tool_call_id，Responses 使用 function_call_output 和 call_id。拒绝并行调用、未知操作、额外参数、重复 ID 和重复动作。拒绝授权或原生失败仅回传错误分类，下一步要求纯文本。中间回执仅在本次内存中使用，最终模型文字可能引用已授权数值并参与后续上下文。停止后不继续调用或自动重放。设置页已打开时停止不会关闭它。
+Chat Completions 使用 tool_call_id，Responses 使用 function_call_output 和 call_id。拒绝并行调用、未知操作、额外参数和重复 ID。拒绝授权或缺少系统权限时仅回传错误分类，下一步要求纯文本。中间回执仅在本次内存中使用，最终模型文字可能引用已授权的路径和数值并参与后续上下文。停止后不继续调用或自动重放。设置页已打开时停止不会关闭它。
 
 Android 的简单计数可直接在本机执行。photo_count 接收按日期升序的 days 数组，每项为日期与非负数量，limited 表示只有部分访问权。计数时 MediaStore 只投影 DATE_ADDED，不读取图片、路径、文件名。拒绝授权时保留输入，不落零值或改发云端。设备工具分支只在用户明确允许回传后将按天汇总发给模型。
 
