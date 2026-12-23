@@ -1,0 +1,102 @@
+# 运行时契约 v1
+
+## 原生桥
+
+一次调用接收应用私有数据库的文件路径和一个 UTF-8 JSON 对象。路径只由宿主提供，不能来自模型。同步调用在后台执行。iOS 通过 `ma_call` 取得 C 字符串，复制后用 `ma_free` 释放。Android 由 `dev.mobileagent.Core.call` 通过 JNI 传递字符串。空指针意味着桥接失败。所有操作都需要整数版本号 `v: 1`。
+
+| op | 其余字段 | 迁移或可观察行为 |
+| --- | --- | --- |
+| list | 无 | 按最新一轮 ID 降序列出 30 个会话或工作任务，包含活动任务 |
+| history | thread、before | 本地读取指定聊天中 ID 小于 before 的最近 30 轮，按 ID 升序返回 |
+| start | goal、model、kind、provider、grant、stream、thread（可选） | kind 默认 work。model 为空时仅 work 可离线进入 review。联网必须提供 grant，进入 planning 后返回一次 request |
+| event | id、seq、frame | 只处理启用 stream 的 planning，校验顺序后更新预览或完成任务 |
+| complete | id, response, failure（可选） | 只接受 planning 的回调。有效文本回复进入 saved，有效工作提案进入 review，网络失败传 null，无效提案或 null 进入 failed |
+| approve | id | 只允许 review → saved。在同一事务中将 draft 移到 artifact |
+| cancel | id | planning 或 review → cancelled，清除 draft、接收进度和预览。已经发出的请求可能计费 |
+| clear | 无 | 删除所有已结束任务，包括 30 条以外的记录。保留活动任务 |
+
+除 event、history 外，成功响应形如 `{"v":1,"tasks":[],"request":null,"api":null}`，失败返回 `{"error":"可展示的错误信息"}`。history 仅返回 v 和 tasks。任务字段包括 id、thread、title、provider、kind、goal、model、status、text、failure 和 created（Unix 秒）。text 按状态取草稿、成果、未完成预览或空串。输入上限 1 MiB，目标最多 8000 字。明文输入会在 start 时保存在应用私有目录，**取消不会清除原始输入**。
+
+## Provider 与授权
+
+离线整理把“标题：甲、乙”转成一张清单，也识别自身输出的 Markdown。复用已保存的成果会填回输入框，用户可以编辑并重新提交。原版作为独立记录保留。没有自动关联的版本树或跨任务记忆。
+
+### 聊天会话
+
+构建 8 区分任务 id 和会话 thread。聊天首轮不带 thread，Rust 以首轮 id 作为会话标识。追问带 thread，新增的任务 id 只标识本轮，流式帧、完成和取消仍按本轮 id 处理。侧栏读取每组最新任务，以第一轮的 goal 作为 title，搜索标题及最新一轮的输入和回复。打开时用最新任务 id 作为 before 读取更早记录，继续向前翻页时传已加载的最小 id。工作任务独立，不能传 thread。
+
+Rust 在同一事务内检查会话存在、服务商匹配、授权及活动任务限制。只取本会话最近 12 轮 saved 问答，从新往旧累计 UTF-8 正文至 128 KiB，超限整轮舍弃并停止。按时间顺序交替发送 user、assistant，最后追加当前 user。历史只读本机 SQLite，不接收界面拼接的角色或消息。使用 [OpenAI 多轮输入](https://developers.openai.com/api/docs/guides/conversation-state) 的 input 或 messages，以及 [DeepSeek messages](https://api-docs.deepseek.com/guides/multi_round_chat/)。新聊天、其他会话和工作请求互相隔离。失败、取消和流式预览不进上下文。
+
+V4 记录没有 provider，首次追问要求模型 ID 一致，之后绑定该次选中的服务商。服务商相同的情况下可以切换模型。清空历史会删除已结束轮次，仍在进行的追问成为独立首轮。
+
+### 请求和授权
+
+kind 取 chat 或 work，与传输协议 api 独立。chat 不声明工具。Chat Completions 只接受 stop 和非空文本，Responses 只接受已完成的 assistant 文本消息，跳过推理项。拒答、工具和超出 64 KiB 的回复都不能当成完整回答。work 才带固定指令和清单工具，下表描述工作请求。
+
+构建 7 默认使用「标准权限」。点击发送时，宿主将本次输入、聊天或工作模式、所选服务和模型组成一次 start。联网时附带 grant=once，无二次弹窗。核心仍拒绝缺少 grant 的联网请求。授权只覆盖本次模型请求，工作提案进入 review 后仍须用户明确 approve。分享仅由用户主动打开系统面板，清空历史仍需确认。
+
+旧版的「每次询问」和「直接发送」都按「标准权限」读取。旧版 grant=direct 仍能被 JSON v1 解析，新版客户端只发 once。「仅本机」保持不变，阻止目录查询和联网聊天，离线工作不读取密钥、不发 grant。此变更不修改 SQLite 结构。
+
+云端模式由 Rust 选择协议并构造请求体。原生宿主按服务读取已选模型，未选择时沿用预设。服务地址与凭据标识固定。点击提交时读取对应密钥，固定 HTTPS POST 地址，拒绝重定向，单次成功响应最多 512 KiB。provider 省略时按 OpenAI 处理，未知服务拒绝。model 为空时直接离线整理。
+
+| provider | 预设与请求 | 协议差异 |
+| --- | --- | --- |
+| openai · GPT-6 系列 | `gpt-6`、`gpt-6.*`、`gpt-6-*` · https://api.openai.com/v1/responses | [Responses 函数调用](https://developers.openai.com/api/docs/guides/function-calling)，使用 instructions、input、扁平工具定义，store=false |
+| openai · 其余 | gpt-5.4-mini · https://api.openai.com/v1/chat/completions | [指定函数、严格结构化参数、关闭并行工具](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat) |
+| deepseek | deepseek-flash · https://api.deepseek.com/chat/completions | [指定函数，关闭思考](https://api-docs.deepseek.com/api/create-chat-completion/)，标准地址不发送 strict 或 parallel_tool_calls |
+
+云端 start 额外返回 api（chat 或 responses），与任务一起写入。客户端只允许固定端点，DeepSeek 仅允许 chat。对 gpt-6.2-sol 的实际请求显示 Chat 默认推理设置与函数工具冲突。[模型文档](https://developers.openai.com/api/docs/models/gpt-6.2-sol)说明该模型拒绝 none。预先选择 Responses，保留默认推理，禁止自动重发。工作模式下两种 OpenAI 协议都要求唯一的严格函数调用，关闭并行工具，保持用户审批。
+
+工作请求的 complete 按发起时的协议解析。Responses 须为 completed 且没有 error 或 incomplete_details。忽略 reasoning 项，其余只能有一个有效的 function_call。Chat 仍须返回一个以 tool_calls 结束的选择和一次工具调用。原生失败时传 response=null 和 failure，例如 `{"kind":"http","status":400,"reason":"reasoning"}`。kind 可为 network、timeout、invalid、http，http 可附带 reason（reasoning、model、quota）。原生端最多检查 16 KiB 错误体，原始文本不入库。Rust 根据分类生成可展示的 failure 字段并禁止失败任务获批。旧版失败没有诊断信息。
+
+服务各保留一份配置，当前选项保存在原生偏好中。iOS 按服务名区分钥匙串账号，只在本机解锁时访问。Android 的 Keystore 生成 AES 密钥，私有偏好保存随机 IV 和 GCM 密文，以服务标识为附加认证数据。应用不把 Key 传给 Rust，不把原始响应和请求头写入数据库。清空历史与移除配置互相独立。切换和保存配置都不会发出探测请求。WorkBuddy 等待应用授权，未注册到请求协议中。
+
+### 流式事件和恢复
+
+构建 6 的联网 start 使用 stream=true。原生传输层按空行切分 text/event-stream，保留完整 UTF-8 帧，seq 从 1 递增，逐帧等 Rust 事务提交。event 返回 `{"v":1,"finished":false,"preview":"已收到的文字"}`。重复或乱序帧不推进状态。终帧返回 `{"v":1,"finished":true}`，原生重新 list，避免再发 complete。服务若返回普通 JSON 则走 complete。
+
+- [Responses](https://developers.openai.com/api/docs/guides/streaming-responses) 增量只用于展示。收到 response.completed 后用最终 response 校验完整结果。
+- Chat Completions 累计文本或唯一工具参数，必须先有对应 finish_reason，再收到 [DONE]。中断或无效终帧不能保存成果。
+- 进行中的 SQLite 记录保留序号、增量和可读预览。完成时清理增量。网络失败保留预览供查看，用户取消时一并丢弃。进程重启只恢复本机进度，不后台续传或重新计费。
+
+### 获取模型
+
+用户主动获取或刷新时，原生端使用新输入的 Key 或已保存的同服务密钥，向 [OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) 的 `GET https://api.openai.com/v1/models` 或 [DeepSeek](https://api-docs.deepseek.com/api/list-models/) 的 `GET https://api.deepseek.com/models` 发送 Bearer 认证。仅查询目录，不发送任务，也不创建 SQLite 记录。拒绝重定向，每页最多 512 KiB。OpenAI 每页请求 500 项，按 has_more 和 last_id 继续，遇到重复游标或超过 20 页时停止并提示失败。
+
+从 data 读取模型 ID，去重，保留 1 到 100 字节的可见 ASCII 标识符。过滤明确不支持文本输入或输出的模型，按名称排除常见图像、音频等专用模型。可见性不等同于工具调用权限。列表仅在当前选择页使用，搜索在本机完成。重新编辑密钥后丢弃尚未保存的选择。点「保存并使用」后才按服务记录模型 ID。移除配置时同时清除模型偏好，历史任务保留当时实际使用的 ID。
+
+### 工具授权
+
+唯一工具 `save_checklist` 的 arguments 是下列对象编码成的 JSON 字符串。
+
+```json
+{"title":"出发前","items":["确认车次","带充电器"]}
+```
+
+标题 1–60 字，1–30 条单行事项，每条最多 240 字。额外字段、未知工具、多调用、截断和拒答均失败。模型只能提出内容，不能提供写入路径、任务 ID 或确认标志。用户确认后只保存被展示的文本，分享是另一项由用户发起的系统操作。执行结果直接来自本地事务，无第二次模型总结调用。
+
+## 持久化与故障恢复
+
+Android 由 `Workspace` 使用 `noBackupFilesDir/agent.sqlite`，iOS 由 `Engine` 使用 `Application Support/agent.sqlite` 并标记排除备份。两端首次打开工作区都会调用 list，由共享核心打开或创建私有文件。每个应用沙箱一个库，同一安装中的多个模型共用任务历史。当前没有应用内多用户隔离。卸载或清除应用数据可能丢失本地记录。
+
+应用构建号、桥接协议和数据库版本独立演进。构建 2 将 SQLite 从 V1 升至 V2。构建 3 和 4 的模型配置沿用 JSON v1 和 SQLite V2。构建 5 增加 SQLite V3 的 api 与 failure 两个可空列。构建 6 在 V4 新增 kind、stream_state、preview，历史记录默认归类为 work。构建 8 在 V5 新增 thread_id、provider 和会话索引。首轮及旧记录的 thread_id 为空，读取时用自身 id，旧聊天不会按内容或时间自动合并。自动迁移只处理已安装应用携带的数据库脚本，不通过网络拉取 SQL，也不负责安装新版 App。
+
+| 时机 | 核心行为 |
+| --- | --- |
+| 编译 | [构建脚本](../crates/agent-core/build.rs) 核对文件清单、连续版本与 SHA-256，将 SQL 编进双端共享核心 |
+| 空库 | 在写事务中按顺序执行全部脚本，登记历史和 user_version。版本为 0 但已有业务对象时停止 |
+| 首次接管 V1 | 用原始 V1 SQL 在内存中生成参考结构，核对旧表和索引后从 V2 开始执行后续迁移，补记基线。记录时间是登记时间 |
+| V2 及以后 | 核对历史记录中的版本、文件名和摘要，只执行后续脚本。同版本不会重放 |
+| 版本过高或历史异常 | 拒绝业务写入并提示。保留原库，使用支持该库的版本或发布修复版，不手工降低版本号 |
+
+[迁移执行器](../crates/agent-core/src/migrations.rs) 在取得 SQLite 写事务后读取版本。所有待执行脚本、历史记录、版本号和该次业务操作共用一个事务。失败时整体回滚，下次打开重新检查。历史校验识别脚本变化，不能替代数据库加密、文件备份或完整性检查。
+
+每个任务是一行。部分唯一索引限制一个活动任务，更新使用 ID 和原状态作为条件，阻止重复审批、越序和迟到响应。事务提交后才向界面返回结果。
+
+重启可继续审阅。遇到中断的 planning，界面会提示取消并复用输入，避免自动重试产生第二次费用。当前只保留任务快照，后续接入外部写操作前须增加操作日志、幂等键和外部结果回读。SQLite 事务无法回滚外部系统的写入。
+
+### 新增数据库变更
+
+1. 在 [migrations](../crates/agent-core/migrations) 追加 `V<连续版本>__<年月日>_<用途>.sql`，例如 `V6__20261224_model_profiles.sql`。已发布脚本及其清单行保持不变。事务和 user_version 由执行器管理，脚本不要自行提交、修改版本号或包含 VACUUM 等不能在事务内执行的操作。
+2. 在该目录用 `shasum -a 256 新文件名.sql >> SHA256SUMS` 追加新文件的校验值，保持版本号数值顺序。只记录文件名，使用 LF 行尾。
+3. 运行 `./scripts/docker.sh core`，验证空库、旧库、跳版、重复打开及失败回滚。涉及任务字段时同时验证已保存内容和待审草稿。双端覆盖安装必须使用相同应用标识和兼容签名。
