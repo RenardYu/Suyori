@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application") version "8.11.1"
     id("org.jetbrains.kotlin.android") version "2.2.20"
@@ -18,6 +20,14 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = 14
         versionName = "0.1.0"
+    }
+    signingConfigs {
+        getByName("debug") {
+            // 优先使用宿主机或容器秘密挂载的固定调试签名，避免清理缓存或换机后无法覆盖安装。
+            val custom = System.getenv("ANDROID_DEBUG_KEYSTORE")?.takeIf { it.isNotBlank() }?.let(::File)
+                ?: File(System.getProperty("user.home"), ".config/suyori/debug.keystore")
+            if (custom.isFile) storeFile = custom
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -1,9 +1,24 @@
 name: Suyori
 on:
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'README.en.md'
+      - 'docs/**'
+      - 'LICENSE'
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'README.en.md'
+      - 'docs/**'
+      - 'LICENSE'
   workflow_dispatch:
+
+# 连续推送时取消同一分支上仍在排队的旧任务，避免占满 macOS 托管队列。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -40,7 +55,9 @@ jobs:
             target/docker/android/app-debug.aab
 
   ios:
-    runs-on: macos-latest
+    # 避开经常拥堵的 macos-latest (arm64) 托管池，使用支持 x86_64 模拟器的 macos-15-intel。
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     needs: core
     steps:
       - uses: actions/checkout@v4

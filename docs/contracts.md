@@ -95,7 +95,7 @@ start 使用 agent=true、grant=once、非空 model。platform 省略时为 andr
 
 文件变更成功时回执 `{"status":..,"path":..}`，status 为 created、overwritten、folder_created、moved（另带 to）或 deleted。失败回执 `{"error":..}`：permission_denied 表示用户拒绝，no_access 表示缺少系统权限，not_found、exists、changed、not_text、too_large、not_empty、unsupported、invalid 分别表示找不到、重名、确认期间已变化、非文本、超限、文件夹非空、提供方不支持和参数无效，restored 表示写入失败后原内容仍在，unverified 表示结果不确定，unavailable 表示无法读取。变更不自动重试，文件写入与 SQLite 无法原子提交。旧版 file_result 结果码保持不变：created、moved、deleted、overwritten、exists、changed、denied、unsupported、restored、unverified。相册可多选，单独走 search_result。
 
-Chat Completions 使用 tool_call_id，Responses 使用 function_call_output 和 call_id。拒绝并行调用、未知操作、额外参数和重复 ID。拒绝授权或缺少系统权限时仅回传错误分类，下一步要求纯文本。中间回执仅在本次内存中使用，最终模型文字可能引用已授权的路径和数值并参与后续上下文。停止后不继续调用或自动重放。设置页已打开时停止不会关闭它。
+Chat Completions 使用 tool_call_id，Responses 使用 function_call_output 和 call_id。拒绝未知操作、额外参数和重复 ID；DeepSeek 等不支持关闭并行调用的模型在同一次回复中发出多条 tool_calls 时，流式解码和 inspect 只保留第一条（index 0）并丢弃其余调用，对 search_files、list_files 省略的可选字段按根目录 / 空词 / any 补齐。拒绝授权或缺少系统权限时仅回传错误分类，下一步要求纯文本。中间回执仅在本次内存中使用，最终模型文字可能引用已授权的路径和数值并参与后续上下文。停止后不继续调用或自动重放。设置页已打开时停止不会关闭它。
 
 Android 的简单计数可直接在本机执行。photo_count 接收按日期升序的 days 数组，每项为日期与非负数量，limited 表示只有部分访问权。计数时 MediaStore 只投影 DATE_ADDED，不读取图片、路径、文件名。拒绝授权时保留输入，不落零值或改发云端。设备工具分支只在用户明确允许回传后将按天汇总发给模型。
 

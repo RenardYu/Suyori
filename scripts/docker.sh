@@ -24,8 +24,13 @@ case "${1:-core}" in
       echo "缺少 Android SDK 许可。请在交互终端运行或指定 ANDROID_LICENSE_FILE。" >&2
       exit 1
     fi
+    keystore="${ANDROID_DEBUG_KEYSTORE:-$HOME/.config/suyori/debug.keystore}"
+    secret_args=(--secret "id=license,src=$license")
+    if [[ -s "$keystore" ]]; then
+      secret_args+=(--secret "id=debug_keystore,src=$keystore")
+    fi
     docker buildx build --platform linux/amd64 --target packages --progress=plain "${@:2}" \
-      --secret "id=license,src=$license" --output type=local,dest=target/docker/android .
+      "${secret_args[@]}" --output type=local,dest=target/docker/android .
     ;;
   *) echo "用法: $0 [core|android]" >&2; exit 2 ;;
 esac

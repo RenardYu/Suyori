@@ -54,6 +54,15 @@ internal fun Glyph(name: String, tint: Color = ink) {
                     line(12,4,6,4); line(4,6,4,18); line(6,20,18,20); line(20,18,20,12)
                     line(10,14,21,3); line(10,14,13,13); line(13,13,22,4)
                 }
+                "复制" -> {
+                    drawRoundRect(tint, Offset(9f,9f), Size(11f,11f), CornerRadius(2.5f), style = Stroke(1.8f))
+                    line(5,15,4,15); line(4,15,4,5); line(4,5,14,5); line(14,5,14,6)
+                }
+                "已复制" -> { line(5,12,10,17); line(10,17,19,7) }
+                "分享" -> {
+                    line(12,4,12,15); line(8,8,12,4); line(12,4,16,8)
+                    line(5,14,5,19); line(5,19,19,19); line(19,19,19,14)
+                }
                 else -> { line(3,12,21,12); line(12,3,12,21) }
             }
         }

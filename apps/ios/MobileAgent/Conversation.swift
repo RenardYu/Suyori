@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct Conversation: View {
     @ObservedObject var store: Workspace
@@ -69,9 +70,17 @@ private struct Turn: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(job.goal).textSelection(.enabled).padding(.horizontal, 16).padding(.vertical, 12)
-                .background(mist, in: .rect(cornerRadius: 22))
-                .padding(.leading, 40).frame(maxWidth: .infinity, alignment: .trailing)
+            // 参考 ChatGPT 样式：用户气泡支持长按菜单与下方紧凑复制按钮。
+            VStack(alignment: .trailing, spacing: 6) {
+                Text(job.goal).textSelection(.enabled).padding(.horizontal, 16).padding(.vertical, 12)
+                    .background(mist, in: .rect(cornerRadius: 22))
+                    .contextMenu {
+                        Button { UIPasteboard.general.string = job.goal } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                        }
+                    }
+                CopyIcon(text: job.goal, label: "复制问题")
+            }.padding(.leading, 40).frame(maxWidth: .infinity, alignment: .trailing)
             HStack(spacing: 8) {
                 if live { ProgressView().controlSize(.small) }
                 Text(job.model.isEmpty ? "历史记录" : job.model)
@@ -106,15 +115,43 @@ private struct Turn: View {
     }
 
     @ViewBuilder private var actions: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 16) {
+            if !job.text.isEmpty {
+                CopyIcon(text: job.text, label: "复制回复")
+            }
+            if job.status == "saved" && !job.text.isEmpty {
+                ShareLink(item: job.text) {
+                    Image(systemName: "square.and.arrow.up").font(.subheadline).foregroundStyle(.secondary)
+                        .accessibilityLabel("分享")
+                }
+            }
             if job.status != "saved" && job.text.isEmpty {
                 Button("重新使用输入") {
                     store.input = job.goal
                 }.disabled(store.active != nil || !store.input.isEmpty)
             }
-            if job.status == "saved" {
-                ShareLink(item: job.text) { Label("分享", systemImage: "square.and.arrow.up") }
-            }
         }.font(.subheadline)
+    }
+}
+
+private struct CopyIcon: View {
+    let text: String
+    let label: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                copied = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                if copied { Text("已复制").font(.caption) }
+            }.font(.subheadline).foregroundStyle(.secondary)
+        }.buttonStyle(.plain).accessibilityLabel(label)
     }
 }

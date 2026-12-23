@@ -20,9 +20,10 @@ impl Scope {
     }
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 enum FileType {
+    #[default]
     Any,
     Folder,
     Audio,
@@ -48,6 +49,7 @@ impl FileType {
 #[serde(deny_unknown_fields)]
 struct Target {
     scope: Scope,
+    #[serde(default)]
     path: String,
 }
 
@@ -71,9 +73,11 @@ struct Moving {
 #[serde(deny_unknown_fields)]
 struct FileSearch {
     scope: Scope,
+    #[serde(default)]
     path: String,
+    #[serde(default)]
     query: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: FileType,
 }
 
@@ -160,9 +164,8 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
         {
             return None;
         }
-        let [call] = msg["tool_calls"].as_array()?.as_slice() else {
-            return None;
-        };
+        // DeepSeek 等非严格模式模型可能同时发出多个 tool_calls，这里只取第一条，其余丢弃不执行。
+        let call = msg["tool_calls"].as_array()?.first()?;
         if call["type"] != "function" {
             return None;
         }
@@ -189,14 +192,20 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
             json!({"days":range.days,"offset":range.offset})
         }
         "search_files" => {
-            let search: FileSearch = serde_json::from_str(raw).ok()?;
+            let mut search: FileSearch = serde_json::from_str(raw).ok()?;
+            if matches!(search.path.as_str(), "." | "./") {
+                search.path.clear();
+            }
             if !valid_path(&search.path, true) || !valid_query(&search.query) {
                 return None;
             }
             json!({"scope":search.scope.id(),"path":search.path,"query":search.query,"type":search.kind.id()})
         }
         "list_files" => {
-            let target: Target = serde_json::from_str(raw).ok()?;
+            let mut target: Target = serde_json::from_str(raw).ok()?;
+            if matches!(target.path.as_str(), "." | "./") {
+                target.path.clear();
+            }
             if !valid_path(&target.path, true) {
                 return None;
             }

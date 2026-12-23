@@ -11,7 +11,7 @@
 
 APK 位于 `target/docker/android/app-debug.apk`，支持 arm64-v8a 和 x86_64。Android 构建使用 linux/amd64。首次运行可在交互终端确认 SDK 许可，也可用 ANDROID_LICENSE_FILE 指定有效许可文件或复用 ANDROID_HOME 下的许可记录。
 
-构建上下文只包含共享核心、构建脚本、Android 源码和构建清单。宿主机的工作区数据库、调试密钥、SDK、Gradle 缓存及 iOS 工程均不参与镜像构建。SDK 许可由 BuildKit 临时挂载。
+构建上下文只包含共享核心、构建脚本、Android 源码和构建清单。宿主机的工作区数据库、调试密钥、SDK、Gradle 缓存及 iOS 工程均不参与镜像构建。SDK 许可和可选的固定调试签名（`ANDROID_DEBUG_KEYSTORE`，默认 `~/.config/suyori/debug.keystore`）由 BuildKit 临时挂载。把调试签名固定在宿主机该路径并自行备份，可避免清理 Docker 缓存或换机后因签名变化导致无法覆盖安装。
 
 ## iOS
 

@@ -44,7 +44,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/workspace/target \
     --mount=type=cache,sharing=locked,target=/root/.gradle \
     --mount=type=cache,id=mobile-agent-debug,target=/root/.android \
-    ./scripts/check.sh android
+    --mount=type=secret,id=debug_keystore,target=/run/secrets/debug.keystore,required=false \
+    ANDROID_DEBUG_KEYSTORE=/run/secrets/debug.keystore ./scripts/check.sh android
 
 FROM scratch AS packages
 COPY --from=android /workspace/apps/android/app/build/outputs/apk/debug/app-debug.apk /

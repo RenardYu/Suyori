@@ -252,28 +252,40 @@ impl Frame {
                 return None;
             };
             let delta = &choice["delta"];
-            if !state.finish.is_empty()
-                || !delta["refusal"].is_null()
-                || !delta["function_call"].is_null()
-            {
+            if !delta["refusal"].is_null() || !delta["function_call"].is_null() {
                 return None;
+            }
+            if !state.finish.is_empty() {
+                // 部分兼容服务在 finish_reason 后还会发一条空 delta 的用量帧，直接忽略。
+                let empty_delta = delta["content"].is_null()
+                    && delta["tool_calls"].is_null()
+                    && choice["finish_reason"].is_null();
+                return empty_delta.then(|| json!({"state":state,"delta":""}));
             }
             if !delta["tool_calls"].is_null() {
                 let calls = delta["tool_calls"].as_array()?;
-                if calls.len() > 1 {
-                    return None;
-                }
-                if let Some(call) = calls.first() {
-                    if call["index"] != 0 || (!call["type"].is_null() && call["type"] != "function")
-                    {
-                        return None;
+                // DeepSeek 等模型不支持关闭并行调用时，仅保留第一条工具调用（index 0），避免整轮失败。
+                for call in calls {
+                    let index = call["index"].as_u64()?;
+                    if index != 0 {
+                        continue;
                     }
-                    if !call["id"].is_null() {
-                        let id = call["id"].as_str()?;
-                        if !state.id.is_empty() && id != state.id {
+                    if let Some(kind) = call["type"].as_str() {
+                        if !kind.is_empty() && kind != "function" {
                             return None;
                         }
-                        state.id = id.into();
+                    } else if !call["type"].is_null() {
+                        return None;
+                    }
+                    if let Some(id) = call["id"].as_str() {
+                        if !id.is_empty() {
+                            if !state.id.is_empty() && id != state.id {
+                                return None;
+                            }
+                            state.id = id.into();
+                        }
+                    } else if !call["id"].is_null() {
+                        return None;
                     }
                     for (key, output) in [("name", &mut state.name), ("arguments", &mut state.args)]
                     {

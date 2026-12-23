@@ -1,5 +1,7 @@
 package dev.mobileagent
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal val ink = Color(0xFF181A1E)
@@ -129,14 +132,42 @@ private fun Conversation(store: Workspace, job: Record) {
 }
 
 @Composable
+private fun CopyAction(text: String, description: String) {
+    val context = LocalContext.current
+    var copied by remember(text) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = description) {
+        context.getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText("Suyori", text))
+        copied = true
+    }.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.size(18.dp)) { Glyph(if (copied) "已复制" else "复制", quiet) }
+        if (copied) Text("已复制", color = quiet, fontSize = 12.sp)
+    }
+}
+
+@Composable
 private fun Turn(store: Workspace, job: Record) {
     val context = LocalContext.current
     val live = job.status == "planning" && store.waiting
     val playing = store.playback.id == job.id
     val body = if (playing) store.playback.visible else job.text
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(job.goal, Modifier.align(Alignment.End).widthIn(max = 300.dp)
-            .background(mist, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp, vertical = 12.dp))
+        // 参考 ChatGPT 样式：用户气泡支持划选，下方附紧凑复制图标。
+        Column(Modifier.align(Alignment.End), horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SelectionContainer {
+                Text(job.goal, Modifier.widthIn(max = 300.dp)
+                    .background(mist, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp, vertical = 12.dp))
+            }
+            CopyAction(job.goal, "复制问题")
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (live) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
             Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "历史记录" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else if (live && store.tool != null) "等你选择" else job.label,
@@ -144,7 +175,7 @@ private fun Turn(store: Workspace, job: Record) {
         }
         val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
         steps.forEach { step ->
-            if (step.text.isNotEmpty()) Text(step.text, lineHeight = 26.sp)
+            if (step.text.isNotEmpty()) SelectionContainer { Text(step.text, lineHeight = 26.sp) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("›_", color = quiet, fontSize = 12.sp, modifier = Modifier.border(1.dp, mist, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp))
                 Text(step.label, Modifier.padding(start = 9.dp), color = quiet, fontSize = 14.sp)
@@ -159,14 +190,19 @@ private fun Turn(store: Workspace, job: Record) {
             } else Text(body, lineHeight = 26.sp)
         }
         if (job.status == "failed") Text(job.failure.ifBlank { "未能完成这次请求。" }, color = amber)
-        if (!live && !playing && !job.active) Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!live && !playing && !job.active) Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (job.text.isNotEmpty()) CopyAction(job.text, "复制回复")
+            if (job.status == "saved" && job.text.isNotEmpty()) Box(Modifier.clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, job.text)
+                    context.startActivity(Intent.createChooser(send, "分享"))
+                }.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                Box(Modifier.size(18.dp)) { Glyph("分享", quiet) }
+            }
             if (job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
                 store.input = job.goal
             }, enabled = store.active == null && store.input.isEmpty()) { Text("重新使用输入") }
-            if (job.status == "saved") TextButton({
-                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, job.text)
-                context.startActivity(Intent.createChooser(send, "分享"))
-            }) { Text("分享") }
         }
     }
 }

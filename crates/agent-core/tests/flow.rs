@@ -662,10 +662,20 @@ fn file_paths_are_relative_scoped_and_validated() {
     for args in [
         json!({"path":"/"}),
         json!({"scope":"root","path":""}),
-        json!({"scope":"workspace"}),
         json!({"scope":"workspace","path":"","recursive":true}),
     ] {
         assert!(inspect("list_files", args)["error"].is_string());
+    }
+    // 非严格模型（如 DeepSeek）省略 path 或传 "." 时自动归一化为根目录。
+    for args in [
+        json!({"scope":"workspace"}),
+        json!({"scope":"workspace","path":"."}),
+        json!({"scope":"workspace","path":"./"}),
+    ] {
+        assert_eq!(
+            inspect("list_files", args)["args"],
+            json!({"scope":"workspace","path":""})
+        );
     }
     let root = json!({"scope":"device","path":""});
     assert_eq!(inspect("list_files", root.clone())["args"], root);
@@ -882,10 +892,18 @@ fn local_search_accepts_filters_but_never_targets_or_approval() {
         json!({"query":"qq"}),
         json!({"scope":"workspace","path":"","query":"qq","type":"exe"}),
         json!({"scope":"workspace","path":"/","query":"qq","type":"any"}),
-        json!({"scope":"workspace","path":"","query":"qq"}),
     ] {
         assert!(inspect("search_files", args)["error"].is_string());
     }
+    // 非严格模型省略 path、query 或 type 时补齐默认值。
+    assert_eq!(
+        inspect("search_files", json!({"scope":"device","query":"qq"}))["args"],
+        json!({"scope":"device","path":"","query":"qq","type":"any"})
+    );
+    assert_eq!(
+        inspect("search_files", json!({"scope":"device","path":"."}))["args"],
+        json!({"scope":"device","path":"","query":"","type":"any"})
+    );
     for (name, valid, invalid) in [
         ("count_images", json!({"days":31}), json!({"days":32})),
         (
@@ -934,4 +952,42 @@ fn local_search_accepts_filters_but_never_targets_or_approval() {
         assert!(saved["request"].is_null());
         assert!(db.run(result)["error"].is_string());
     }
+}
+
+#[test]
+fn deepseek_parallel_and_sparse_stream_keeps_first_tool_call() {
+    let db = Workspace::new();
+    let mut state = Value::Null;
+    // 模拟 DeepSeek 同轮发出两条并行 tool_calls、续帧带空 id/type、以及 finish_reason 后的用量尾帧。
+    let events = [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"search_files","arguments":"{\"scope\":\"device\","}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"","function":{"arguments":"\"query\":\"qqmusic\"}"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"search_files","arguments":"{\"scope\":\"device\",\"type\":\"audio\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[{"delta":{},"finish_reason":null}],"usage":{"total_tokens":42}}),
+    ];
+    for (i, ev) in events.into_iter().enumerate() {
+        let reply = db.run(json!({
+            "op":"agent_frame","api":"chat","state":state,"seq":i + 1,
+            "frame":format!("data: {ev}")
+        }));
+        assert!(reply["error"].is_null(), "frame {}: {reply}", i + 1);
+        state = reply["state"].clone();
+    }
+    let done = db
+        .run(json!({"op":"agent_frame","api":"chat","seq":6,"state":state,"frame":"data: [DONE]"}));
+    let step = db.run(json!({"op":"inspect","api":"chat","response":done["response"]}));
+    assert_eq!(step["callId"], "call_0");
+    assert_eq!(step["name"], "search_files");
+    assert_eq!(
+        step["args"],
+        json!({"scope":"device","path":"","query":"qqmusic","type":"any"})
+    );
+    // 非流式多条 tool_calls 同样只保留第一条。
+    let batch = db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+        {"type":"function","id":"a","function":{"name":"list_files","arguments":"{\"scope\":\"device\"}"}},
+        {"type":"function","id":"b","function":{"name":"list_files","arguments":"{\"scope\":\"workspace\"}"}}
+    ]}}]}}));
+    assert_eq!(batch["callId"], "a");
+    assert_eq!(batch["items"][0]["tool_calls"].as_array().unwrap().len(), 1);
 }
