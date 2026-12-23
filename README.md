@@ -22,7 +22,7 @@ Suyori 是手机上的个人助手。Android 和 iOS 都支持连续对话、修
 
 ### Android
 
-从 [Suyori 发布页](https://github.com/RenardYu/Suyori/releases) 选择以 `suyori-` 开头的 Android APK。没有此类附件时，可从源码[本地构建](#默认用-docker-构建)。预览版为调试签名，请只在受信任设备上使用。
+下载 **[Suyori 0.1.0 · 构建 10 APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-android-debug.apk)**，或查看[发布说明及校验和](https://github.com/RenardYu/Suyori/releases/tag/v0.1.0-preview.10)。预览版为调试签名，请只在受信任设备上使用。
 
 Suyori 使用独立的应用标识 `dev.suyori`。首次安装可与旧版 Mobile Agent 并存，需重新配置模型和授权。不会导入旧版会话、密钥或相册权限。如需保留旧记录，请在卸载旧应用前先分享留存。
 
@@ -38,7 +38,7 @@ Suyori 使用独立的应用标识 `dev.suyori`。首次安装可与旧版 Mobil
 
 ### iPhone
 
-当前提供 Xcode 工程，尚无 TestFlight 或 App Store 下载。使用 Mac 安装 Xcode 和 Rust，在项目根目录运行 `rustup target add aarch64-apple-ios`。打开 [MobileAgent.xcodeproj](apps/ios/MobileAgent.xcodeproj)，选择 MobileAgent 应用目标，在 **Signing & Capabilities** 选择自己的 Team，按需修改 Bundle Identifier。连接 iPhone，选择该设备并运行。模拟器与工具链配置见[开发说明](docs/development.md)。
+发布页提供 **[未签名 iOS 真机 IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-ios-unsigned.ipa)**（需用自己的 Apple 开发证书及配置描述文件重新签名，**不能直接安装**），以及 **[Apple Silicon 模拟器包](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.10/suyori-0.1.0-10-ios-simulator-arm64.zip)**（解压后执行 `xcrun simctl install booted MobileAgent.app`，不能安装到 iPhone）。尚无 TestFlight 或 App Store 分发。也可从 Xcode 工程自行构建：使用 Mac 安装 Xcode 和 Rust，在项目根目录运行 `rustup target add aarch64-apple-ios`。打开 [MobileAgent.xcodeproj](apps/ios/MobileAgent.xcodeproj)，选择 MobileAgent 应用目标，在 **Signing & Capabilities** 选择自己的 Team，按需修改 Bundle Identifier。连接 iPhone，选择该设备并运行。模拟器与工具链配置见[开发说明](docs/development.md)。
 
 ## 检查更新
 
