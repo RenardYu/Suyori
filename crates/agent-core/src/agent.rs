@@ -11,7 +11,7 @@ struct FileName {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewFile {
+struct TextFile {
     name: String,
     content: String,
 }
@@ -91,17 +91,17 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
     let raw = call["arguments"].as_str()?;
     let args = match name {
         "list_files" if serde_json::from_str::<Value>(raw).ok()? == json!({}) => json!({}),
-        "read_text_file" => {
+        "read_text_file" | "move_file" | "delete_file" => {
             let file: FileName = serde_json::from_str(raw).ok()?;
             if !valid_name(&file.name) {
                 return None;
             }
             json!({"name":file.name})
         }
-        "create_text_file" => {
-            let file: NewFile = serde_json::from_str(raw).ok()?;
+        "create_text_file" | "overwrite_text_file" => {
+            let file: TextFile = serde_json::from_str(raw).ok()?;
             if !valid_name(&file.name)
-                || !file.name.to_ascii_lowercase().ends_with(".txt")
+                || (name == "create_text_file" && !file.name.to_ascii_lowercase().ends_with(".txt"))
                 || file.content.len() > 32768
                 || file.content.contains('\0')
             {
@@ -121,12 +121,18 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Created,
+    Deleted,
+    Moved,
+    Overwritten,
+    Changed,
+    Unsupported,
+    Restored,
     Exists,
     Denied,
     Unverified,
 }
 
-// 写入后由宿主回读，结果直接结束本轮，避免再次推理导致重复写入。
+// 文件变更由宿主核验后直接结束本轮，拒绝也不能让模型重试。
 pub fn finish_file(
     tx: &Transaction<'_>,
     id: i64,
@@ -138,9 +144,17 @@ pub fn finish_file(
     }
     let text = match status {
         FileStatus::Created => format!("已在所选文件夹新建「{name}」，并核对了文件内容。"),
-        FileStatus::Exists => format!("「{name}」已存在，未覆盖。"),
-        FileStatus::Denied => "已取消新建文件。".into(),
-        FileStatus::Unverified => format!("无法确认「{name}」是否写入完整，请先检查所选文件夹。"),
+        FileStatus::Deleted => format!("已删除「{name}」。"),
+        FileStatus::Moved => format!("已将「{name}」移到你选择的目标文件夹。"),
+        FileStatus::Overwritten => format!("已覆盖「{name}」，并核对了文件内容。"),
+        FileStatus::Exists => format!("目标文件夹中已存在「{name}」，未覆盖。"),
+        FileStatus::Denied => format!("已取消对「{name}」的操作。"),
+        FileStatus::Changed => format!("「{name}」已变化或找不到，未执行操作。请重新核对文件。"),
+        FileStatus::Unsupported => format!("文件提供方不支持对「{name}」执行此操作，未更改文件。"),
+        FileStatus::Restored => format!("覆盖「{name}」失败，已核对原内容仍在。"),
+        FileStatus::Unverified => {
+            format!("无法确认「{name}」的操作结果，请先检查文件夹，避免重复操作。")
+        }
     };
     tx.execute("UPDATE tasks SET status='saved', artifact=?, preview=NULL WHERE id=? AND status='planning' AND agent=1",params![text,id])
 }

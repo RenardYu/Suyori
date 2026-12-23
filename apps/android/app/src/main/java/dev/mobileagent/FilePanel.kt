@@ -29,9 +29,9 @@ internal fun FolderPicker(store: Workspace) {
         if (it != null) store.pickFolder(it)
     }
     TextButton({
-        try { picker.launch(store.folder?.uri) }
+        try { picker.launch(store.folder.pickerUri) }
         catch (_: android.content.ActivityNotFoundException) { store.error = "系统文件选择器不可用" }
-    }) { Text(if (store.folder == null) "选择文件夹" else "更换文件夹") }
+    }) { Text(if (store.folder.isDefault) "选择文件夹" else "更换文件夹") }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -44,7 +44,6 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
     var message by remember(folder, entry) { mutableStateOf("读取中…") }
     var files by remember(folder, entry) { mutableStateOf(emptyList<FolderEntry>()) }
     LaunchedEffect(folder, entry) {
-        if (folder == null) return@LaunchedEffect
         try {
             if (entry != null) {
                 message = withContext(Dispatchers.IO) { folder.read(resolver, entry.name) }.ifEmpty { "空文件" }
@@ -63,24 +62,25 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(start = 22.dp, end = 22.dp, bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (entry != null || folder?.parent != null) TextButton({
-                    if (entry != null) preview = null else store.navigate(folder?.parent)
+                if (entry != null || folder.parent != null) TextButton({
+                    if (entry != null) preview = null else store.navigate(folder.parent)
                 }) { Text("返回") }
-                Text(entry?.name ?: folder?.title ?: "本机文件", Modifier.weight(1f),
+                Text(entry?.name ?: folder.title, Modifier.weight(1f),
                     fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 TextButton(close) { Text("完成") }
             }
             if (entry == null) {
-                Text("工作时可在所选文件夹里查文件、读文本或新建 TXT。每次操作前都会询问你。", color = quiet, fontSize = 14.sp)
+                Text(if (folder.isDefault) "文件保存在本机。也可以为这段对话选择其他文件夹。"
+                    else "此文件夹仅用于这段对话，重启后恢复默认工作区。", color = quiet, fontSize = 14.sp)
                 Row {
                     FolderPicker(store)
-                    if (folder != null) TextButton({ store.navigate(null) }) { Text("断开", color = quiet) }
+                    if (!folder.isDefault) TextButton({ store.navigate(null) }) { Text("恢复默认", color = quiet) }
                 }
             }
-            if (folder != null && message.isNotEmpty()) SelectionContainer {
+            if (message.isNotEmpty()) SelectionContainer {
                 Text(message, Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp), color = ink)
             }
-            if (folder != null && entry == null) LazyColumn {
+            if (entry == null) LazyColumn {
                 items(files) { file ->
                     HorizontalDivider(color = mist)
                     Row(Modifier.fillMaxWidth().clickable {
@@ -98,24 +98,83 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
 
 @Composable
 internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceAction.Files) {
-    Text(action.label, fontWeight = FontWeight.SemiBold)
-    store.folder?.let { Text("所在文件夹  " + it.title, color = quiet) }
+    val folder = store.folder
+    val resolver = LocalContext.current.contentResolver
+    var review by remember(prompt, folder) { mutableStateOf<FileReview?>(null) }
+    var error by remember(prompt, folder) { mutableStateOf<String?>(null) }
+    var destination by remember(prompt, folder) { mutableStateOf<LocalFolder?>(null) }
+    LaunchedEffect(prompt, folder) {
+        if (action !is DeviceAction.Existing) return@LaunchedEffect
+        try {
+            review = withContext(Dispatchers.IO) { folder.review(resolver, action) }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            error = if (action is DeviceAction.Overwrite) "请检查文件名和写入权限。仅支持 32 KiB 以内的 UTF-8 文本。"
+                else "没有找到可操作的文件，请检查文件夹和权限。"
+        }
+    }
+    Text(action.label + "？", fontWeight = FontWeight.SemiBold)
+    Text("工作区  " + folder.title, color = quiet)
+    if (action is DeviceAction.Existing && review == null) {
+        Text(error ?: "正在核对文件…", color = quiet)
+    }
     when (action) {
         is DeviceAction.CreateFile -> {
-            SelectionContainer {
-                Text(action.content.ifEmpty { "（空文件）" }, Modifier.fillMaxWidth().heightIn(max = 200.dp)
-                    .verticalScroll(rememberScrollState()).padding(8.dp))
-            }
+            FileText(action.content)
             Text("只新建文件，不覆盖同名文件。", color = quiet, fontSize = 13.sp)
+        }
+        is DeviceAction.Overwrite -> {
+            review?.original?.let {
+                Text("原文（仅本机预览）", color = quiet)
+                FileText(it)
+            }
+            Text("覆盖后", color = quiet)
+            FileText(action.content)
+        }
+        is DeviceAction.Delete -> {
+            Text("删除后可能无法恢复。", color = MaterialTheme.colorScheme.error)
+        }
+        is DeviceAction.Move -> if (review != null) {
+            val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+                if (uri != null) destination = runCatching { LocalFolder.selected(uri) }.getOrNull()
+            }
+            TextButton({
+                try { picker.launch(destination?.pickerUri ?: folder.pickerUri) }
+                catch (_: android.content.ActivityNotFoundException) { store.error = "系统文件选择器不可用" }
+            }) { Text(destination?.let { "移至  " + it.title + "  ›" } ?: "选择目标文件夹") }
+            Text("保留原文件名，遇到同名文件会停止。", color = quiet, fontSize = 13.sp)
         }
         else -> Text("将" + (if (action is DeviceAction.ReadFile) "文件正文" else "最多 100 项名称及类型") +
             "发送给 " + prompt.provider.label + " 继续回答。", color = quiet, fontSize = 13.sp)
     }
+    val ready = (action !is DeviceAction.Existing || review != null) &&
+        (action !is DeviceAction.Move || destination != null)
+    val destructive = action is DeviceAction.Delete || action is DeviceAction.Overwrite
+    val accept = when (action) {
+        is DeviceAction.CreateFile -> "新建文件"
+        is DeviceAction.Delete -> "删除文件"
+        is DeviceAction.Move -> "移到这里"
+        is DeviceAction.Overwrite -> "覆盖文件"
+        is DeviceAction.ReadFile -> "发送正文"
+        DeviceAction.ListFiles -> "发送列表"
+    }
+    val decline = if (action is DeviceAction.Write) "不" + action.verb else "不发送"
     Row(verticalAlignment = Alignment.CenterVertically) {
-        if (store.folder != null) Button({ prompt.answer.complete(true) }) {
-            Text(if (action is DeviceAction.CreateFile) "确认新建" else "允许一次")
+        Button({
+            if (store.tool === prompt && store.folder == folder) prompt.confirm(review, destination)
+        }, enabled = ready, colors = if (destructive) ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.buttonColors()) {
+            Text(accept)
         }
+        TextButton({ prompt.answer.complete(false) }) { Text(decline) }
         FolderPicker(store)
-        TextButton({ prompt.answer.complete(false) }) { Text("拒绝") }
+    }
+}
+
+@Composable
+private fun FileText(content: String) {
+    SelectionContainer {
+        Text(content.ifEmpty { "（空文件）" }, Modifier.fillMaxWidth().heightIn(max = 160.dp)
+            .verticalScroll(rememberScrollState()).padding(8.dp))
     }
 }

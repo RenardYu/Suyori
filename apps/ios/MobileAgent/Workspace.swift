@@ -36,17 +36,30 @@ final class Workspace: ObservableObject {
     }
     @Published private var drafts = [Draft: String]()
     private var draftKey: Draft { kind == .chat ? .chat(current) : .work(current) }
-    private var last = [ActivityKind: Int]()
+    @Published private var pending = [Draft: [Attachment]]()
+    var attachments: [Attachment] { pending[draftKey] ?? [] }
+
+    func attach(_ urls: [URL]) async {
+        guard !busy, !waiting else { return }
+        busy = true
+        defer { busy = false }
+        let existing = attachments
+        do {
+            let files = try await Task.detached { try Attachment.pick(urls, existing: existing) }.value
+            pending[draftKey] = existing + files
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func removeAttachment(_ file: Attachment) {
+        if !busy { pending[draftKey]?.removeAll { $0.id == file.id } }
+    }
     var input: String {
         get { drafts[draftKey] ?? "" }
         set { drafts[draftKey] = newValue }
     }
     @Published private(set) var configured = Provider.allCases.filter(Profiles.has)
     @Published private(set) var selected: Provider?
-    @Published private(set) var mode = AccessMode.restore(UserDefaults.standard.string(forKey: "access"))
-    @Published var sharing = UserDefaults.standard.object(forKey: "sharing") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(sharing, forKey: "sharing") }
-    }
+    @Published private(set) var mode = AccessMode.ask
     @Published private(set) var kind = ActivityKind.work
     @Published private(set) var current: Int?
     @Published private(set) var preview = ""
@@ -88,19 +101,14 @@ final class Workspace: ObservableObject {
             }
         }
     }
-    var effective: Provider? { mode == .local ? nil : selected }
+    var effective: Provider? { selected }
     var cloud: Bool { effective != nil }
 
-    func open(_ job: Job?, kind: ActivityKind? = nil) {
+    func open(_ job: Job?) {
         guard !busy else { return }
+        if current != job?.thread { mode = .ask }
         current = job?.thread
-        self.kind = job?.kind ?? kind ?? self.kind
-        last[self.kind] = current
-    }
-
-    func switchTab(_ type: ActivityKind) {
-        let job = active?.kind == type ? active : tasks.first { $0.kind == type && $0.thread == last[type] }
-        open(job, kind: type)
+        kind = job?.kind ?? .work
     }
 
     func earlier(thread: Int, before: Int) async throws -> [Job] {
@@ -112,7 +120,6 @@ final class Workspace: ObservableObject {
     func setAccess(_ option: AccessMode) {
         guard !busy, !waiting else { return }
         mode = option
-        UserDefaults.standard.set(option.rawValue, forKey: "access")
     }
 
     typealias Transport = (URL, String, Data?, ((Int, String) async throws -> Bool)?) async throws -> Data
@@ -122,10 +129,15 @@ final class Workspace: ObservableObject {
     init(engine: Engine = Engine(), transport: @escaping Transport = requestData) {
         self.engine = engine
         self.transport = transport
-        selected = configured.first { $0.rawValue == UserDefaults.standard.string(forKey: "provider") }
+        // 曾暂停联网的设备需主动重选模型。
+        if UserDefaults.standard.string(forKey: "access") != "local" {
+            selected = configured.first { $0.rawValue == UserDefaults.standard.string(forKey: "provider") }
+        }
     }
 
     func select(_ provider: Provider?) {
+        if selected != nil { mode = .ask }
+        UserDefaults.standard.removeObject(forKey: "access")
         selected = provider
         UserDefaults.standard.set(provider?.rawValue, forKey: "provider")
     }
@@ -150,16 +162,39 @@ final class Workspace: ObservableObject {
         if selected == provider { select(nil) }
         return true
     }
-    @Published var folder: LocalFolder?
+    // 每段对话单独保存本次运行的目录选择，系统授权不随聊天记录持久化。
+    @Published private var folders = [Draft: LocalFolder]()
+    var folder: LocalFolder {
+        get { folders[draftKey] ?? engine.defaultFolder }
+        set {
+            guard !busy, !writing, !waiting || (prompt != nil && active?.thread == current) else { return }
+            if folder != newValue { mode = .ask }
+            folders[draftKey] = newValue == engine.defaultFolder ? nil : newValue
+        }
+    }
+
+    func resetFolder() { folder = engine.defaultFolder }
     @Published private(set) var prompt: FilePrompt?
     @Published private(set) var writing = false
-    private var decision: CheckedContinuation<LocalFolder?, Never>?
+    private struct Approval {
+        let folder: LocalFolder
+        var review: LocalFolder.Review?
+        var destination: LocalFolder?
+    }
+    private var decision: CheckedContinuation<Approval?, Never>?
 
-    func resolve(_ request: FilePrompt, allow: Bool) {
-        guard request.id == prompt?.id, !busy, waiting, !allow || folder != nil else { return }
-        writing = request.create
+    func resolve(_ request: FilePrompt, allow: Bool, review: LocalFolder.Review? = nil,
+                 destination: LocalFolder? = nil) {
+        guard request.id == prompt?.id, active?.thread == current, !busy, waiting else { return }
+        var approval: Approval?
+        if allow {
+            guard !request.action.existing || review?.source == folder,
+                  request.action != .move || destination != nil else { return }
+            approval = Approval(folder: folder, review: review, destination: destination)
+        }
+        writing = request.action.writes
         prompt = nil
-        decision?.resume(returning: allow ? folder : nil)
+        decision?.resume(returning: approval)
         decision = nil
     }
 
@@ -169,7 +204,7 @@ final class Workspace: ObservableObject {
     private var network: Task<Void, Never>?
 
     var active: Job? { tasks.first(where: \.active) }
-    var ready: Bool { !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var ready: Bool { !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
 
     var canSend: Bool {
         ready && !busy && !waiting && (active == nil || (active?.status == "review" && active?.thread == current))
@@ -191,6 +226,7 @@ final class Workspace: ObservableObject {
             if let id { command["id"] = id }
             let provider = effective
             let goal = input
+            let files = op == "start" ? attachments : []
             var token: String?
             if op == "start" {
                 guard ready, active == nil || (active?.status == "review" && active?.thread == current) else { return }
@@ -201,10 +237,14 @@ final class Workspace: ObservableObject {
                 if let current { command["thread"] = current }
                 if let active { command["replace"] = active.id }
                 command["kind"] = kind.rawValue
-                command["goal"] = goal
+                if provider != .openai && files.contains(where: { $0.mime == "application/pdf" }) {
+                    error = "当前服务不支持 PDF，请选择支持 PDF 的 OpenAI 模型，或发送文本。"
+                    return
+                }
+                command["goal"] = ([goal] + files.map { "📎 " + $0.name }).filter { !$0.isEmpty }.joined(separator: "\n")
                 command["model"] = provider.model
                 command["grant"] = "once"
-                command[kind == .chat ? "stream" : "agent"] = true
+                command["agent"] = true
                 command["platform"] = "ios"
                 command["provider"] = provider.rawValue
                 token = Profiles.read(provider)
@@ -236,16 +276,21 @@ final class Workspace: ObservableObject {
             if op == "clear" {
                 begin(nil)
                 drafts = drafts.filter { $0.key == .work(nil) || $0.key == .chat(nil) }
-                last.removeAll()
+                folders.removeAll()
+                mode = .ask
+                pending = pending.filter { $0.key == .work(nil) || $0.key == .chat(nil) }
+                do { try await engine.clearAttachments() }
+                catch { self.error = "部分附件副本未能清除。" }
                 current = active?.thread
                 if let active { kind = active.kind }
             }
             if op == "start" || (op == "list" && current == nil && active != nil) {
+                let chosen = op == "start" && current == nil ? folders.removeValue(forKey: draftKey) : nil
                 let remaining = op == "start" && input != goal ? input : ""
-                if op == "start" { drafts[draftKey] = nil }
+                if op == "start" { drafts[draftKey] = nil; pending[draftKey] = nil }
                 current = tasks.first?.thread
                 kind = tasks.first?.kind ?? .work
-                last[kind] = current
+                if let chosen { folders[draftKey] = chosen }
                 if !remaining.isEmpty { input = remaining }
             }
             if let body = snapshot.request, let job = active, let provider, let token {
@@ -257,16 +302,10 @@ final class Workspace: ObservableObject {
                     var failure: [String: Any]?
                     do {
                         let endpoint = try provider.taskURL(api: snapshot.api)
-                        if job.kind == .work {
-                            response = try await agent(job, provider, endpoint, token, body, api: snapshot.api ?? "")
-                        } else {
-                            response = try await transport(endpoint, token, body) { [self] seq, frame in
-                                try Task.checkCancellation()
-                                let event = try await engine.receive(job.id, seq: seq, frame: frame)
-                                if let text = event.preview, active?.id == job.id { update(text) }
-                                return event.finished
-                            }
-                        }
+                        let api = snapshot.api ?? ""
+                        let attached = try await engine.archive(files, turn: job.id, body: body, api: api)
+                        try Task.checkCancellation()
+                        response = try await agent(job, provider, endpoint, token, attached, api: api)
                     } catch let service as ServiceError {
                         failure = service.diagnostic
                     } catch let url as URLError where url.code == .timedOut {
@@ -335,34 +374,52 @@ extension Workspace {
             }
             guard !final, active?.id == job.id, !busy, waiting,
                   let call = step["callId"] as? String, calls.insert(call).inserted, calls.count <= 3,
-                  let action = step["name"] as? String, ["list_files","read_text_file","create_text_file"].contains(action),
+                  let tool = step["name"] as? String, let action = FileAction(rawValue: tool),
                   let args = step["args"] as? [String: String],
                   let items = step["items"] as? [[String: Any]] else { throw invalid }
             let name = args["name"] ?? ""
-            guard actions.insert(action + "/" + name).inserted else { throw invalid }
+            guard actions.insert(tool + "/" + name).inserted else { throw invalid }
             let question = FilePrompt(action: action, name: name, content: args["content"] ?? "", provider: provider)
-            let selected = await withCheckedContinuation { continuation in
-                prompt = question
-                decision = continuation
+            let approval: Approval?
+            if current == job.thread, mode.allows(action) {
+                approval = Approval(folder: folder)
+                writing = action.writes
+            } else {
+                approval = await withCheckedContinuation { continuation in
+                    prompt = question
+                    decision = continuation
+                }
             }
             try Task.checkCancellation()
-            if question.create {
+            if action.writes {
                 var status = "denied"
-                if let selected {
+                if let approval {
                     status = await Task.detached {
-                        (try? selected.create(name, content: question.content)) ?? "unverified"
+                        do {
+                            if action == .create {
+                                return try approval.folder.create(name, content: question.content)
+                            }
+                            guard let review = approval.review else { return "denied" }
+                            return try approval.folder.change(question, review: review, destination: approval.destination)
+                        } catch { return "unverified" }
                     }.value
                 }
-                let result = ["denied": "已拒绝", "exists": "已跳过", "created": "已完成"][status] ?? "未完成"
+                let result: String
+                switch status {
+                case "created", "overwritten", "moved", "deleted": result = "已完成"
+                case "denied": result = "已拒绝"
+                case "exists", "changed": result = "已跳过"
+                default: result = "未完成"
+                }
                 try await record(job.id, result + " · " + question.label)
                 let command: [String: Any] = ["v": 1, "op": "file_result", "id": job.id, "name": name, "status": status]
                 _ = try await engine.execute(JSONSerialization.data(withJSONObject: command))
                 return Data()
             }
             var receipt: [String: Any] = ["error": "permission_denied"]
-            if let selected {
+            if let selected = approval?.folder {
                 do {
-                    if action == "list_files" {
+                    if action == .list {
                         let files = try await Task.detached { try selected.entries() }.value
                         receipt = ["entries": files.prefix(100).map { ["name": $0.name, "directory": $0.directory] as [String: Any] },
                                    "truncated": files.count > 100]
@@ -372,7 +429,7 @@ extension Workspace {
                 } catch { receipt = ["error": "unavailable"] }
             }
             try Task.checkCancellation()
-            let status = selected == nil ? "已拒绝" : (receipt["error"] == nil ? "已完成" : "未完成")
+            let status = approval == nil ? "已拒绝" : (receipt["error"] == nil ? "已完成" : "未完成")
             try await record(job.id, status + " · " + question.label)
             let output = String(decoding: try JSONSerialization.data(withJSONObject: receipt), as: UTF8.self)
             input.append(contentsOf: items)

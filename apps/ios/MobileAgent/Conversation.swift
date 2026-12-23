@@ -76,18 +76,17 @@ private struct Turn: View {
                 if live { ProgressView().controlSize(.small) }
                 Text(job.model.isEmpty ? "历史记录" : job.model)
                 Text("·")
-                Text(job.status == "planning" && !live ? "已中断" : job.label)
+                Text(job.status == "planning" && !live ? "已中断" : (live && store.prompt != nil ? "等你选择" : job.label))
             }.font(.footnote).foregroundStyle(.secondary)
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 if !line.text.isEmpty { Text(line.text).lineSpacing(6).textSelection(.enabled) }
                 Label(line.label, systemImage: "terminal").font(.subheadline).foregroundStyle(.secondary)
             }
             if !text.isEmpty { reply }
-            if live, let prompt = store.prompt { FileApproval(store: store, prompt: prompt) }
             if job.status == "failed" {
-                Text(job.failure ?? "旧版未记录具体失败原因。").foregroundStyle(amber)
+                Text(job.failure ?? "未能完成这次请求。").foregroundStyle(amber)
             }
-            if !live && !playing { actions }
+            if !live && !playing && !job.active { actions }
         }
     }
 
@@ -107,32 +106,15 @@ private struct Turn: View {
     }
 
     @ViewBuilder private var actions: some View {
-        if job.active {
-            if job.status == "review" {
-                Text(store.cloud ? "可直接输入修改意见，确认后保存到本机" : "确认后保存到本机").font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Text("仅保留已收到的预览。取消后可重新使用输入。").font(.subheadline).foregroundStyle(.secondary)
+        HStack(spacing: 18) {
+            if job.status != "saved" && job.text.isEmpty {
+                Button("重新使用输入") {
+                    store.input = job.goal
+                }.disabled(store.active != nil || !store.input.isEmpty)
             }
-            HStack(spacing: 20) {
-                if job.status == "review" {
-                    Button("确认保存") { Task { await store.approve(job.id) } }
-                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
-                        .accessibilityIdentifier("approve")
-                }
-                Button("取消任务") { Task { await store.cancel(job.id) } }
-                    .foregroundStyle(.secondary).accessibilityIdentifier("cancel")
-            }.disabled(store.busy)
-        } else {
-            HStack(spacing: 18) {
-                if job.status != "saved" && job.text.isEmpty {
-                    Button("重新使用输入") {
-                        store.input = job.goal
-                    }.disabled(store.active != nil || !store.input.isEmpty)
-                }
-                if store.sharing && job.status == "saved" {
-                    ShareLink(item: job.text) { Label("分享", systemImage: "square.and.arrow.up") }
-                }
-            }.font(.subheadline)
-        }
+            if job.status == "saved" {
+                ShareLink(item: job.text) { Label("分享", systemImage: "square.and.arrow.up") }
+            }
+        }.font(.subheadline)
     }
 }

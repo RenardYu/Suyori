@@ -35,7 +35,7 @@ internal object PhotoCount {
         // 多个时间段或带分析要求的提问交给工作模型，不能用默认七天冒充结果。
         if (period.findAll(text).count() != 1) return false
         return photo.containsMatchIn(text) && (count.containsMatchIn(text) || Regex("看看|查看|整理|查一下").containsMatchIn(text)) &&
-            !Regex("如何|怎么|教程|代码|清单|删除|清理|上传|发给|分析|比较|对比|筛选|截图|视频|微信|建议|占用|空间|分类|最多|最少").containsMatchIn(text)
+            !Regex("如何|怎么|教程|代码|清单|删|移到|移动|覆盖|清理|上传|发给|分析|比较|对比|筛选|截图|视频|微信|建议|占用|空间|分类|最多|最少").containsMatchIn(text)
     }
 
     fun dates(goal: String, today: LocalDate): List<LocalDate> {

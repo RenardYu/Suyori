@@ -9,9 +9,11 @@ struct Snapshot {
 // SQLite 和 JSON 处理在独立执行器上串行完成。
 actor Engine {
     private let directory: URL
+    nonisolated let defaultFolder: LocalFolder
 
     init(directory: URL = .applicationSupportDirectory) {
         self.directory = directory
+        self.defaultFolder = LocalFolder(appDirectory: directory)
     }
 
     private func invoke(_ command: Data) throws -> (Data, [String: Any]?) {
@@ -41,6 +43,26 @@ actor Engine {
         let command: [String: Any] = ["v": 1, "op": "event", "id": id, "seq": seq, "frame": frame]
         let (data, _) = try invoke(JSONSerialization.data(withJSONObject: command))
         return try JSONDecoder().decode(Event.self, from: data)
+    }
+
+    func archive(_ attachments: [Attachment], turn: Int, body: Data, api: String) throws -> Data {
+        guard !attachments.isEmpty else { return body }
+        var base = directory.appending(path: "attachments", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try base.setResourceValues(flags)
+        for file in attachments {
+            let folder = base.appending(path: String(turn)).appending(path: file.id.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try file.data.write(to: folder.appending(component: file.name), options: .withoutOverwriting)
+        }
+        return try Attachment.inserting(attachments, into: body, api: api)
+    }
+
+    func clearAttachments() throws {
+        let base = directory.appending(path: "attachments")
+        if FileManager.default.fileExists(atPath: base.path) { try FileManager.default.removeItem(at: base) }
     }
 
     func execute(_ command: Data) throws -> Snapshot {

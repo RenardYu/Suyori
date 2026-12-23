@@ -6,18 +6,28 @@ enum ActivityKind: String, Codable, CaseIterable {
 }
 
 enum AccessMode: String, CaseIterable {
-    case standard, local
+    case ask, assisted, full
 
-    // 旧版两种联网选项统一使用标准权限，离线选项保持不变。
-    static func restore(_ value: String?) -> AccessMode {
-        value == AccessMode.local.rawValue ? .local : .standard
+    var label: String {
+        switch self {
+        case .ask: "请求批准"
+        case .assisted: "帮我批准"
+        case .full: "完全访问权限"
+        }
     }
-
-    var label: String { self == .local ? "仅本机" : "标准权限" }
     var detail: String {
         switch self {
-        case .standard: "工作可多次调用模型，访问文件前会询问。"
-        case .local: "暂停模型请求，仍可浏览本机文件。"
+        case .ask: "每次查看或更改文件前都问我。"
+        case .assisted: "自动把文件名和类型发给模型，其他操作先问我。"
+        case .full: "可把文件名和文本发给模型，也可自动新建 TXT。"
+        }
+    }
+
+    func allows(_ action: FileAction) -> Bool {
+        switch action {
+        case .list: self != .ask
+        case .read, .create: self == .full
+        case .move, .delete, .overwrite: false
         }
     }
 }
@@ -25,33 +35,40 @@ enum AccessMode: String, CaseIterable {
 struct AccessSheet: View {
     @ObservedObject var store: Workspace
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmFull = false
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 5) {
-                    if store.waiting { Text("停止接收后可更改权限。").font(.footnote).padding() }
-                    ForEach(AccessMode.allCases, id: \.self) { mode in
-                        Button { store.setAccess(mode) } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(mode.label).font(.headline).foregroundStyle(ink)
-                                    Text(mode.detail).font(.subheadline).foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                                if store.mode == mode { Image(systemName: "checkmark").bold().foregroundStyle(accent) }
-                            }.padding(14).background(store.mode == mode ? mist : .clear, in: .rect(cornerRadius: 17))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(store.waiting || store.busy).accessibilityIdentifier("mode-" + mode.rawValue)
-                    }
-                    Divider().padding(.vertical, 10)
-                    Toggle("显示系统分享入口", isOn: $store.sharing).padding(.horizontal, 14).accessibilityIdentifier("sharing")
-                    Text("对话保存在本机。分享时由你选择接收方。")
-                        .font(.footnote).foregroundStyle(.secondary).padding(14)
-                }.padding(16)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("何时需要你批准？").font(.title3.bold()).padding(12)
+                if store.waiting { Text("停止接收后可更改权限。").font(.footnote).padding() }
+                ForEach(AccessMode.allCases, id: \.self) { mode in
+                    Button {
+                        if mode == .full && store.mode != .full { confirmFull = true }
+                        else { store.setAccess(mode); dismiss() }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(mode.label).font(.headline).foregroundStyle(mode == .full ? amber : ink)
+                                Text(mode.detail).font(.subheadline).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if store.mode == mode {
+                                Image(systemName: "checkmark").bold().foregroundStyle(mode == .full ? amber : accent)
+                            }
+                        }.padding(14).background(store.mode == mode ? mist : .clear, in: .rect(cornerRadius: 17))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(store.waiting || store.busy).accessibilityIdentifier("mode-" + mode.rawValue)
+                }
+                Text("仅限当前工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。")
+                    .font(.footnote).foregroundStyle(.secondary).padding(12)
+            }.padding(16)
+        }.presentationDetents([.height(420), .large]).presentationDragIndicator(.visible)
+            .alert("允许自动读写？", isPresented: $confirmFull) {
+                Button("取消", role: .cancel) {}
+                Button("允许", role: .destructive) { store.setAccess(.full); dismiss() }
+            } message: {
+                Text("当前工作区里的名称和文本可直接发给模型，也可新建 TXT。切换对话、工作区或重启后恢复逐次询问。")
             }
-            .navigationTitle("权限管理").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("done-access") }
-        }.presentationDetents([.height(405), .large]).presentationDragIndicator(.visible)
     }
 }

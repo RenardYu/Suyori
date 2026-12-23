@@ -16,27 +16,29 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 enum class AccessMode(val label: String, val detail: String) {
-    STANDARD("标准权限", "默认使用所选模型。工作可多次调用模型，读取文件或发送设备数据前会询问。"),
-    LOCAL("仅本机", "暂停模型请求和更新检查，仍可浏览本机文件。");
+    ASK("请求批准", "每次查看或更改文件前都问我。"),
+    ASSISTED("帮我批准", "自动把文件名和类型发给模型，其他操作先问我。"),
+    FULL("完全访问权限", "可把文件名和文本发给模型，也可自动新建 TXT。");
 
-    fun effective(selected: Provider?) = selected.takeUnless { this == LOCAL }
-
-    companion object {
-        // 沿用旧版离线限制，合并两种联网选项。
-        fun restore(value: String?) = if (value == LOCAL.name) LOCAL else STANDARD
+    internal fun allows(action: DeviceAction) = when (action) {
+        DeviceAction.ListFiles -> this != ASK
+        is DeviceAction.ReadFile, is DeviceAction.CreateFile -> this == FULL
+        else -> false
     }
 }
 
 // 点击发送时固定当前输入和目标。一次授权只能用于本条消息。
 internal class Submission(val kind: String, val goal: String, val provider: Provider?, val model: String?, val thread: Long? = null,
-                          val replace: Long? = null) {
+                          val replace: Long? = null, val files: List<Attachment> = emptyList(),
+                          private val agent: Boolean = kind == "work") {
     fun command(): JSONObject {
-        val data = JSONObject().put("v", 1).put("op", "start").put("kind", kind).put("goal", goal)
+        val display = (listOf(goal.trim()) + files.map { "📎 " + it.name }).filter { it.isNotEmpty() }.joinToString("\n")
+        val data = JSONObject().put("v", 1).put("op", "start").put("kind", kind).put("goal", display)
         if (thread != null) data.put("thread", thread)
         if (replace != null) data.put("replace", replace)
         requireNotNull(provider)
         return data.put("model", requireNotNull(model)).put("provider", provider.id)
-            .put(if (kind == "work") "agent" else "stream", true).put("grant", "once")
+            .put(if (agent) "agent" else "stream", true).put("grant", "once")
     }
 }
 
@@ -57,19 +59,37 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         private set
     var current by mutableStateOf<Long?>(null)
         private set
-    private val last = mutableMapOf<String, Long?>()
+    private val archive = File(app.noBackupFilesDir, "attachments")
+    private val files = androidx.compose.runtime.mutableStateMapOf<String, List<Attachment>>()
+    internal val attachments get() = files[draftKey].orEmpty()
 
-    fun switchTab(type: String) {
-        val job = active?.takeIf { it.kind == type }
-            ?: tasks.find { it.kind == type && it.thread == last[type] }
-        open(job, type)
+    internal fun attach(uris: List<android.net.Uri>) {
+        if (busy || waiting) return
+        val key = draftKey
+        val existing = attachments
+        busy = true
+        operation = viewModelScope.launch {
+            try {
+                val imported = withContext(Dispatchers.IO) {
+                    Attachment.pick(getApplication<Application>().contentResolver, uris, existing)
+                }
+                files[key] = existing + imported
+            } catch (e: CancellationException) { throw e }
+            catch (e: IllegalArgumentException) { error = e.message }
+            catch (_: Exception) { error = "文件读取失败，请重新选择。" }
+            finally { busy = false }
+        }
     }
 
-    fun open(job: Record?, type: String = kind) {
+    internal fun removeAttachment(item: Attachment) {
+        if (!busy) files[draftKey] = attachments - item
+    }
+
+    fun open(job: Record?) {
         if (busy) return
-        kind = job?.kind ?: type
+        if (current != job?.thread) mode = AccessMode.ASK
+        kind = job?.kind ?: "work"
         current = job?.thread
-        last[kind] = current
     }
 
     internal suspend fun earlier(thread: Long, before: Long): List<Record> {
@@ -83,31 +103,23 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     private var versionJob: Job? = null
 
     fun checkUpdates(manual: Boolean = false) {
-        if (mode == AccessMode.LOCAL || versionJob?.isActive == true) return
+        if (versionJob?.isActive == true || (!manual && needsSelection)) return
         versionJob = viewModelScope.launch { updates.checkNow(manual) }
     }
 
     private val profiles = Profiles(app)
     private val permissions = app.getSharedPreferences("task-access", 0)
-    var mode by mutableStateOf(AccessMode.restore(permissions.getString("mode", null)))
+    // 曾明确暂停联网的设备需要重新选择服务，不能在升级后自动发送。
+    private var needsSelection = permissions.getString("mode", null) == "LOCAL"
+    var mode by mutableStateOf(AccessMode.ASK)
         private set
-    var sharing by mutableStateOf(permissions.getBoolean("sharing", true))
-        private set
-    val effective get() = mode.effective(selected)
+    val effective get() = selected
 
     fun setAccess(option: AccessMode) {
-        if (busy || waiting) return
-        if (option == AccessMode.LOCAL) versionJob?.cancel()
-        mode = option
-        permissions.edit().putString("mode", option.name).apply()
+        if (!busy && !waiting) mode = option
     }
 
-    fun allowSharing(value: Boolean) {
-        sharing = value
-        permissions.edit().putBoolean("sharing", value).apply()
-    }
-
-    var selected by mutableStateOf(profiles.selected)
+    var selected by mutableStateOf(profiles.selected.takeUnless { needsSelection })
         private set
     var configured by mutableStateOf(Provider.entries.filter(profiles::has))
         private set
@@ -115,20 +127,23 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         private set
 
     suspend fun loadModels(provider: Provider, draft: String): List<String> = withContext(Dispatchers.IO) {
-        check(mode != AccessMode.LOCAL)
         val token = draft.ifEmpty {
             runCatching { profiles.read(provider) }.getOrNull() ?: throw ServiceError(0)
         }
         fetchModels(provider) { url -> requestJson(url, token) }
     }
 
-    val cloud get() = effective != null
     suspend fun configure(action: (Profiles) -> Unit): Boolean {
-        if (busy || active != null || mode == AccessMode.LOCAL) return false
+        if (busy || active != null) return false
         busy = true
         try {
             withContext(Dispatchers.IO) { action(profiles) }
             models = Provider.entries.associateWith(profiles::model)
+            if (needsSelection) {
+                needsSelection = false
+                permissions.edit().remove("mode").apply()
+            }
+            if (selected != null) mode = AccessMode.ASK
             selected = profiles.selected
             configured = Provider.entries.filter(profiles::has)
             return true
@@ -146,23 +161,34 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     internal val playback = Playback(viewModelScope)
     var activity by mutableStateOf(emptyList<ActivityLine>())
         private set
-    internal var folder by mutableStateOf<LocalFolder?>(null)
-        private set
-    fun pickFolder(uri: android.net.Uri?) {
-        if (writing || (waiting && tool?.action !is DeviceAction.Files)) return
-        folder = try { uri?.let(LocalFolder::selected) } catch (_: Exception) {
+    private val defaultFolder = LocalFolder.default(app)
+    // 目录授权跟随本次运行中的对话，不把临时系统授权写入历史记录。
+    private val folders = androidx.compose.runtime.mutableStateMapOf<String, LocalFolder>()
+    internal val folder get() = folders[draftKey] ?: defaultFolder
+
+    fun pickFolder(uri: android.net.Uri) {
+        if (writing || busy || (waiting && (tool?.action !is DeviceAction.Files || active?.thread != current))) return
+        val selected = try { LocalFolder.selected(uri) } catch (_: Exception) {
             error = "无法访问这个文件夹，请重新选择"
-            null
+            return
         }
+        selectFolder(selected)
     }
+
+    private fun selectFolder(selected: LocalFolder?) {
+        if (folder != (selected ?: defaultFolder)) mode = AccessMode.ASK
+        if (selected == null) folders.remove(draftKey) else folders[draftKey] = selected
+    }
+
     internal fun navigate(folder: LocalFolder?) {
-        if (!waiting && !busy) this.folder = folder
+        if (!waiting && !busy) selectFolder(folder)
     }
+
     var writing by mutableStateOf(false)
         private set
     var waiting by mutableStateOf(false)
         private set
-    val ready get() = input.isNotBlank()
+    val ready get() = input.isNotBlank() || attachments.isNotEmpty()
 
     init { execute("list") }
 
@@ -176,7 +202,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
     fun send(askPhotos: () -> Unit, chooseModel: () -> Unit, fromOption: Boolean = false) {
         if (!canSend || pendingPhoto != null) return
-        if (!fromOption && PhotoCount.matches(input, tasks.find { it.thread == current })) {
+        if (attachments.isEmpty() && !fromOption && PhotoCount.matches(input, tasks.find { it.thread == current })) {
             val query = Submission(kind, input, null, null, current, review?.id)
             if (PhotoCount.available(getApplication())) {
                 execute("photo_count", message = query)
@@ -191,7 +217,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             chooseModel()
             return
         }
-        execute("start", message = Submission(kind, input, provider, models.getValue(provider), current, review?.id))
+        if (provider != Provider.OPENAI && attachments.any { it.pdf }) {
+            error = "当前服务不支持 PDF，请选择支持 PDF 的 OpenAI 模型，或发送文本。"
+            return
+        }
+        execute("start", message = Submission(kind, input, provider, models.getValue(provider), current, review?.id, attachments, agent = true))
     }
 
     fun photosGranted() {
@@ -241,16 +271,23 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                 tasks = snapshot.tasks
                 if (op == "clear") {
                     drafts.keys.filter { "-" in it }.forEach { drafts.remove(it) }
-                    last.clear()
+                    folders.clear()
+                    mode = AccessMode.ASK
+                    files.keys.filter { "-" in it }.forEach { files.remove(it) }
+                    if (!withContext(Dispatchers.IO) { archive.deleteRecursively() }) error = "部分附件副本未能清除。"
                     current = active?.thread
                     active?.let { kind = it.kind }
                 }
                 if (message != null || (op == "list" && current == null && active != null)) {
+                    val newFolder = if (message != null && current == null) folders.remove(draftKey) else null
                     val remaining = if (message != null && input != message.goal) input else ""
-                    if (message != null) drafts.remove(draftKey)
+                    if (message != null) {
+                        drafts.remove(draftKey)
+                        files.remove(draftKey)
+                    }
                     current = tasks.first().thread
                     kind = tasks.first().kind
-                    last[kind] = current
+                    if (newFolder != null) folders[draftKey] = newFolder
                     if (remaining.isNotEmpty()) input = remaining
                 }
                 val playing = tasks.find { it.id == playback.id }
@@ -264,7 +301,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                     waiting = false
                 }
                 snapshot.request?.let {
-                    plan(it, snapshot.api, tasks.first().id, checkNotNull(provider), checkNotNull(token))
+                    plan(it, snapshot.api, tasks.first().id, checkNotNull(provider), checkNotNull(token), message?.files.orEmpty())
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -288,19 +325,24 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         var selectedFolder: LocalFolder? = null
         val allowed = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
+            if (active?.thread == current && mode.allows(action)) {
+                selectedFolder = folder
+                if (action is DeviceAction.Write) writing = true
+                return@withContext true
+            }
             tool = prompt
             try {
-                val approved = prompt.answer.await() && active?.id == id && waiting && !busy
-                if (approved && action is DeviceAction.Files) selectedFolder = checkNotNull(folder)
-                if (action is DeviceAction.CreateFile) writing = true
+                val approved = prompt.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                if (approved && action is DeviceAction.Files) selectedFolder = folder
+                if (action is DeviceAction.Write) writing = true
                 approved
             } finally {
                 if (tool === prompt) tool = null
             }
         }
-        if (action is DeviceAction.CreateFile) {
+        if (action is DeviceAction.Write) {
             val status = if (!allowed) "denied" else try {
-                action.execute(getApplication(), selectedFolder).getString("status")
+                action.execute(getApplication(), selectedFolder, prompt.review, prompt.destination).getString("status")
             } catch (_: Exception) { "unverified" }
             return JSONObject().put("op", "file_result").put("v", 1).put("id", id)
                 .put("name", action.name).put("status", status)
@@ -317,7 +359,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun plan(request: JSONObject, api: String, id: Long, provider: Provider, token: String) {
+    private fun plan(request: JSONObject, api: String, id: Long, provider: Provider, token: String, attachments: List<Attachment>) {
         waiting = true
         playback.start(id)
         activity = emptyList()
@@ -325,6 +367,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             var finished = false
             val reply = withContext(Dispatchers.IO) {
                 runCatching {
+                    if (attachments.isNotEmpty()) {
+                        val dir = File(archive, id.toString())
+                        attachments.forEach { it.archive(dir) }
+                        attachParts(request, api, attachments)
+                    }
                     val url = URL(provider.taskUrl(api))
                     if (request.has("tools")) {
                         runAgent(api, request, { body ->
@@ -339,8 +386,8 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                             val receipt = perform(id, provider, action)
                             val status = when (receipt.optString("error", receipt.optString("status"))) {
                                 "denied", "permission_denied" -> "已拒绝"
-                                "unavailable", "unverified" -> "未完成"
-                                "exists" -> "已跳过"
+                                "unavailable", "unverified", "restored", "unsupported" -> "未完成"
+                                "exists", "changed" -> "已跳过"
                                 else -> "已完成"
                             }
                             withContext(Dispatchers.Main) {
@@ -350,7 +397,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                                 activity = activity + line
                                 playback.start(id)
                             }
-                            if (action is DeviceAction.CreateFile) {
+                            if (action is DeviceAction.Write) {
                                 check(engine.execute(receipt).error == null)
                                 finished = true
                             }

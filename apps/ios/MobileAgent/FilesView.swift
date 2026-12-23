@@ -5,7 +5,7 @@ struct FolderPicker: View {
     @ObservedObject var store: Workspace
     @State private var presented = false
     var body: some View {
-        Button(store.folder == nil ? "选择文件夹" : "更换文件夹") { presented = true }
+        Button(store.folder.isDefault ? "选择文件夹" : "更换文件夹") { presented = true }
             .fileImporter(isPresented: $presented, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result { store.folder = LocalFolder(root: url) }
                 else { store.error = "无法访问这个文件夹，请重新选择" }
@@ -25,30 +25,29 @@ struct FilesView: View {
             List {
                 Section {
                     FolderPicker(store: store)
-                    if store.folder != nil { Button("断开") { store.folder = nil } }
+                    if !store.folder.isDefault { Button("恢复默认") { store.resetFolder() } }
                 } footer: {
-                    Text("工作时可在所选文件夹里查文件、读文本或新建 TXT。每次操作前都会询问你。")
+                    Text(store.folder.isDefault ? "文件保存在本机。也可以为这段对话选择其他文件夹。" :
+                         "此文件夹仅用于这段对话，重启后恢复默认工作区。")
                 }
                 if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
-                if store.folder != nil {
-                    ForEach(entries) { item in
-                        Button {
-                            if item.directory { store.folder?.components.append(item.name) }
-                            else { preview = item }
-                        } label: {
-                            Label(item.name, systemImage: item.directory ? "folder" : "doc.text").foregroundStyle(ink)
-                        }
+                ForEach(entries) { item in
+                    Button {
+                        if item.directory { store.folder.components.append(item.name) }
+                        else { preview = item }
+                    } label: {
+                        Label(item.name, systemImage: item.directory ? "folder" : "doc.text").foregroundStyle(ink)
                     }
                 }
             }
             .navigationDestination(item: $preview) { item in
-                if let folder = store.folder { TextPreview(folder: folder, name: item.name) }
+                TextPreview(folder: store.folder, name: item.name)
             }
-            .navigationTitle(store.folder?.title ?? "本机文件").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(store.folder.title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if store.folder?.components.isEmpty == false {
+                if !store.folder.components.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("返回") { store.folder?.components.removeLast() }
+                        Button("返回") { store.folder.components.removeLast() }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
@@ -56,7 +55,7 @@ struct FilesView: View {
             .task(id: store.folder) {
                 entries = []
                 message = ""
-                guard let folder = store.folder else { return }
+                let folder = store.folder
                 do {
                     let files = try await Task.detached { try folder.entries() }.value
                     guard !Task.isCancelled else { return }
@@ -88,26 +87,90 @@ private struct TextPreview: View {
 struct FileApproval: View {
     @ObservedObject var store: Workspace
     let prompt: FilePrompt
+    @State private var review: LocalFolder.Review?
+    @State private var destination: LocalFolder?
+    @State private var picking = false
+    @State private var error: String?
+
+    private var accept: String {
+        switch prompt.action {
+        case .list: "发送列表"
+        case .read: "发送正文"
+        case .create: "新建文件"
+        case .move: "移到这里"
+        case .delete: "删除文件"
+        case .overwrite: "覆盖文件"
+        }
+    }
+    private var ready: Bool {
+        (!prompt.action.existing || (review != nil && review?.source == store.folder)) &&
+        (prompt.action != .move || destination != nil)
+    }
+
+    private func preview(_ text: String) -> some View {
+        Text(text.isEmpty ? "（空文件）" : text).font(.callout).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            .background(mist, in: .rect(cornerRadius: 10))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(prompt.label).font(.headline)
-            if let folder = store.folder { Text("所在文件夹  " + folder.title).foregroundStyle(.secondary) }
-            if prompt.create {
-                ScrollView { Text(prompt.content.isEmpty ? "（空文件）" : prompt.content).textSelection(.enabled) }
-                    .frame(maxHeight: 200)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(prompt.label + "？").font(.headline)
+            Text("工作区  " + store.folder.title).font(.footnote).foregroundStyle(.secondary)
+            if prompt.action.existing && review == nil {
+                Text(error ?? "正在核对文件…").font(.footnote)
+            }
+            switch prompt.action {
+            case .create:
+                preview(prompt.content)
                 Text("只新建文件，不覆盖同名文件。").font(.footnote)
-            } else {
-                Text("将" + (prompt.action == "read_text_file" ? "文件正文" : "最多 100 项名称及类型") +
+            case .overwrite:
+                if let original = review?.original {
+                    Text("原文（仅本机预览）").font(.footnote)
+                    preview(String(decoding: original, as: UTF8.self))
+                }
+                Text("覆盖后").font(.footnote)
+                preview(prompt.content)
+            case .delete:
+                Text("删除后可能无法恢复。").font(.footnote).foregroundStyle(.red)
+            case .move:
+                if review != nil {
+                    Button(destination.map { "移至  " + $0.title + "  ›" } ?? "选择目标文件夹") { picking = true }
+                        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+                            if case .success(let url) = result { destination = LocalFolder(root: url) }
+                            else { store.error = "无法访问目标文件夹" }
+                        }
+                    Text("保留原文件名，遇到同名文件会停止。").font(.footnote)
+                }
+            case .list, .read:
+                Text("将" + (prompt.action == .read ? "文件正文" : "最多 100 项名称及类型") +
                      "发送给 " + prompt.provider.label + " 继续回答。").font(.footnote)
             }
-            HStack(spacing: 16) {
-                if store.folder != nil {
-                    Button(prompt.create ? "确认新建" : "允许一次") { store.resolve(prompt, allow: true) }
-                        .buttonStyle(.borderedProminent)
-                }
+            HStack(spacing: 14) {
+                Button(accept) { store.resolve(prompt, allow: true, review: review, destination: destination) }
+                    .buttonStyle(.borderedProminent).disabled(!ready)
+                    .tint(prompt.action == .delete || prompt.action == .overwrite ? .red : accent)
+                Button(prompt.action.writes ? "不" + prompt.action.verb : "不发送") {
+                    store.resolve(prompt, allow: false)
+                }.foregroundStyle(.secondary)
                 FolderPicker(store: store)
-                Button("拒绝") { store.resolve(prompt, allow: false) }.foregroundStyle(.secondary)
             }.font(.subheadline)
+        }
+        .task(id: store.folder) {
+            review = nil
+            destination = nil
+            error = nil
+            guard prompt.action.existing else { return }
+            let folder = store.folder
+            do {
+                let snapshot = try await Task.detached { try folder.review(prompt) }.value
+                if !Task.isCancelled { review = snapshot }
+            } catch {
+                if !Task.isCancelled {
+                    self.error = prompt.action == .overwrite ? "请检查文件名和权限。仅支持 32 KiB 以内的 UTF-8 文本。" :
+                        "没有找到可操作的文件，请检查文件夹和权限。"
+                }
+            }
         }
     }
 }

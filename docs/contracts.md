@@ -13,7 +13,7 @@
 | agent_frame | api、seq、frame、state（首帧省略） | 工作模式按单次推理从 1 计数，在内存返回 state 和公开 delta，终帧返回 response。无数据库操作 |
 | inspect | api、response | 校验完整模型回复。done 为真时结束本轮推理，否则返回调用 ID、回传项、工具名及参数，仍须宿主授权 |
 | progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 3 行。提交后返回 recorded |
-| file_result | id、name、status | 仅接受进行中的工作请求。宿主回报 created、exists、denied 或 unverified 后结束本轮，重复回调无效 |
+| file_result | id、name、status | 宿主核验变更后结束当前 Agent 轮次，重复回调无效。结果码见下文 |
 | event | id、seq、frame | 只处理启用 stream 的 planning，校验顺序后更新预览或完成任务 |
 | complete | id, response, failure（可选） | 只接受 planning 的回调。有效文本回复进入 saved，有效工作提案进入 review，网络失败传 null，无效提案或 null 进入 failed |
 | approve | id | 只允许 review → saved。在同一事务中将 draft 移到 artifact |
@@ -24,7 +24,24 @@
 
 ## Provider 与授权
 
-构建 11 的两端工作请求都使用 agent=true，工作和聊天都需要模型。普通回复和清单都直接结束。旧版待审稿仍可审批、取消或被同一会话的新请求替换。仅本机浏览文件和 Android 相册直接计数不调用 start。
+构建 12 使用单一对话入口。新会话写入 kind=work，既有会话的 kind 和 thread 不变。两端都以 agent=true 发送，普通回答和清单直接结束。浏览本机文件和 Android 相册直接计数不调用 start。
+
+### 附件与操作权限
+
+点「＋」后可选择两种独立操作。
+
+- **添加文件**只读取系统选择器返回的文件。支持一条消息带文字和最多 4 个文件，合计不超过 8 MiB。单个 UTF-8 文本上限 128 KiB，也可发送 PNG、JPEG、WebP。PDF 限 OpenAI。图片和 PDF 需要所选模型支持。服务协议见 [OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs) 和 [DeepSeek 消息格式](https://api-docs.deepseek.com/api/create-chat-completion/)。
+- **工作区**默认使用本机应用私有的 workspace 目录，独立于附件和数据库。未指定目录的对话共用默认工作区，清空对话不会删除其中的文件。通过「＋」→「工作区」→「选择文件夹」为当前对话单独指定系统目录。进入子目录会切换操作范围，点「恢复默认」可切回。重启应用后所有对话回到默认工作区，外部目录需重新选择。模型不能提供路径，移动的目标文件夹由用户另选。文件提供方可能连接云盘。
+
+| 操作权限 | 自动执行 | 需要确认 |
+| --- | --- | --- |
+| 请求批准（默认） | 无 | 所有文件工具 |
+| 帮我批准 | 向模型发送文件名和类型 | 读正文、新建、移动、覆盖、删除 |
+| 完全访问权限 | 向模型发送名称、类型及文本，新建 TXT | 移动、覆盖、删除 |
+
+自动批准仅在当前工作区内生效。切换对话、目录、模型或重启时恢复「请求批准」。系统授权始终由用户完成。Android 设备工具仍需单独批准。点击发送即同意把本条文字和主动添加的附件发送给所选模型，不再弹出文件工具确认菜单。
+
+未发送的附件快照按会话暂存在内存中。发送时原生端在应用私有的 attachments 目录按轮次和随机子目录归档副本，不上传到中转服务器。SQLite 的 goal 只附加文件名。原生端将文件内容放入本轮最后一条用户消息，模型工具回合可能重复携带。追问不自动重新附加文件，但会话历史可能包含文件名和模型引用的片段。清空历史会移除本机附件副本，不影响原件。
 
 ### 会话和轮次
 
@@ -34,21 +51,26 @@ Rust 在同一事务内检查会话存在、服务商匹配、授权及活动任
 
 V4 记录没有 provider，首次追问要求模型 ID 一致，之后绑定该次选中的服务商。服务商相同的情况下可以切换模型。清空历史会删除已结束轮次，仍在进行的追问成为独立首轮。
 
-### 工作工具与追问
+### 工具与追问
 
-start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios。聊天用 stream=true 走原来的 event。工作模式由核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多四次推理、三次串行操作。只有终帧通过 inspect 后，宿主才可展示授权提示。工作模式不声明或接受 save_checklist。
+start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios。核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多四次推理、三次串行操作。只有终帧通过 inspect 后，宿主才可展示授权提示。Agent 不声明或接受 save_checklist。
 
 | 工具 | 参数与回执 |
 | --- | --- |
 | ask_user | question 最多 240 字，options 为 2 至 4 个互异的单行选项，每项最多 80 字。以 saved 结束当前轮，不占活动任务。原生菜单追加「自己输入」。下一次提问携带问题和选项，关闭菜单不发请求 |
-| list_files | 空对象。只回传已选目录前 100 个可见直接子项的名称、目录标记及是否截断 |
-| read_text_file | name 为当前目录的一个可见文件名。允许一次后回传不超过 32 KiB 的 UTF-8 正文 |
+| list_files | 空对象。只回传当前工作区前 100 个可见直接子项的名称、目录标记及是否截断 |
+| read_text_file | name 为当前目录的一个可见文件名。按照批准模式回传不超过 32 KiB 的 UTF-8 正文 |
 | create_text_file | name 为新 TXT 名称，content 为不超过 32 KiB 的文本。展示全部内容，确认新建后回读字节比对。结果由宿主直接结束本轮，不再调用模型 |
+| overwrite_text_file | name 为已存在的文本文件名，content 为完整新内容。原文和新内容均为 32 KiB 以内的 UTF-8 文本，核对原文后覆盖并回读 |
+| move_file | 只接收 name，移至用户选择的目标文件夹。保留原名，遇到重名停止，不递归移动目录 |
+| delete_file | 只接收 name，核对身份后删除一个普通文件，并再次检查目录 |
 | count_images | days 为 1 至 31 的整数。按本地自然日含今天，返回每日数量、入库时间口径和是否部分授权 |
 | device_status | metric 只接受 battery 或 storage，返回电量百分比或内部可用字节 |
 | open_settings | page 只接受 wifi、bluetooth、storage、app。只回报已请求打开或不可用，不确认修改 |
 
-后三项设备工具仅 Android 开放。目录仅在本次运行中选择。文件名最多 255 字节，不允许路径、隐藏文件、控制字符和双向覆盖字符。Android 只从授权树中解析直接子项。iOS 在作用域内协调读写，拒绝符号链接。系统权限和将数据发给模型的授权分开。工作流中的公开操作说明及短状态存入 activity，不将操作行、原始文件回执、推理或调用参数拼入下一轮。用户输入及回复中引用的内容仍会进入会话。
+后三项设备工具仅 Android 开放。目录仅在本次运行中选择。文件名最多 255 字节，不允许路径、隐藏文件、控制字符和双向覆盖字符。Android 从私有工作区或授权树中解析直接子项。外部文件仅在同一提供方内直接移动。将默认工作区中的 TXT 移到外部时，先新建并核对内容，再复核并移除源文件，中断可能保留两份。iOS 在作用域内协调读写，拒绝符号链接。系统权限和将数据发给模型的授权分开。工作流中的公开操作说明及短状态存入 activity，不将操作行、原始文件回执、推理或调用参数拼入下一轮。用户输入及回复中引用的内容仍会进入会话。
+
+文件变更由宿主提交 file_result。成功结果为 created、moved、deleted 或 overwritten。exists 表示重名，changed 表示确认期间文件已变化，denied 表示用户拒绝，unsupported 表示未执行，restored 表示写入失败后原内容仍在，unverified 表示结果不确定。所有状态均结束本轮，不自动重试。新建、覆盖、移动和删除只操作单个文件。
 
 Chat Completions 使用 tool_call_id，Responses 使用 function_call_output 和 call_id。拒绝并行调用、未知操作、额外参数、重复 ID 和重复动作。拒绝授权或原生失败仅回传错误分类，下一步要求纯文本。中间回执仅在本次内存中使用，最终模型文字可能引用已授权数值并参与后续上下文。停止后不继续调用或自动重放。设置页已打开时停止不会关闭它。
 
@@ -56,11 +78,9 @@ Android 两个标签页的简单计数可直接在本机执行。photo_count 接
 
 ### 基础请求和授权
 
-kind 取 chat 或 work，与传输协议 api 独立。chat 不声明工具。Chat Completions 只接受 stop 和非空文本，Responses 只接受已完成的 assistant 文本消息，跳过推理项。拒答、工具和超出 64 KiB 的回复都不能当成完整回答。下表描述未启用 agent 的旧工作请求。
+kind 取 chat 或 work，与传输协议 api 独立。未启用 agent 的 chat 不声明工具。Chat Completions 只接受 stop 和非空文本，Responses 只接受已完成的 assistant 文本消息，跳过推理项。拒答、工具和超出 64 KiB 的回复都不能当成完整回答。下表描述未启用 agent 的旧工作请求。
 
-构建 7 默认使用「标准权限」。点击发送时，宿主将本次输入、聊天或工作模式、所选服务和模型组成一次 start。联网时附带 grant=once，无二次弹窗。核心仍拒绝缺少 grant 的联网请求。未启用 agent 时授权只覆盖本次模型请求，工作提案进入 review 后仍须用户明确 approve。分享仅由用户主动打开系统面板，清空历史仍需确认。
-
-旧版的「每次询问」和「直接发送」都按「标准权限」读取。旧版 grant=direct 仍能被 JSON v1 解析，新版客户端只发 once。「仅本机」保持不变，阻止模型目录查询和联网推理。此变更不修改 SQLite 结构。
+点击发送时，宿主使用 grant=once 创建一轮请求。此前暂停联网的设备需主动重选模型。系统分享只由用户发起，清空历史需明确确认。
 
 云端模式由 Rust 选择协议并构造请求体。原生宿主按服务读取已选模型，未选择时沿用预设。服务地址与凭据标识固定。点击提交时读取对应密钥，固定 HTTPS POST 地址，拒绝重定向，单次成功响应最多 512 KiB。provider 省略时按 OpenAI 处理，未知服务拒绝。model 为空时不发请求。
 
@@ -74,11 +94,11 @@ kind 取 chat 或 work，与传输协议 api 独立。chat 不声明工具。Cha
 
 清单提案的 complete 按发起时的协议解析。Responses 须为 completed 且没有 error 或 incomplete_details。忽略 reasoning 项，其余只能有一个有效的 function_call。Chat 仍须返回一个以 tool_calls 结束的选择和一次工具调用。原生失败时传 response=null 和 failure，例如 `{"kind":"http","status":400,"reason":"reasoning"}`。kind 可为 network、timeout、invalid、http，http 可附带 reason（reasoning、model、quota）。原生端最多检查 16 KiB 错误体，原始文本不入库。Rust 根据分类生成可展示的 failure 字段并禁止失败任务获批。旧版失败没有诊断信息。
 
-服务各保留一份配置，当前选项保存在原生偏好中。iOS 按服务名区分钥匙串账号，只在本机解锁时访问。Android 的 Keystore 生成 AES 密钥，私有偏好保存随机 IV 和 GCM 密文，以服务标识为附加认证数据。应用不把 Key 传给 Rust，不把原始响应和请求头写入数据库。清空历史与移除配置互相独立。切换和保存配置都不会发出探测请求。WorkBuddy 等待应用授权，未注册到请求协议中。
+服务各保留一份配置，当前选项保存在原生偏好中。iOS 按服务名区分钥匙串账号，只在本机解锁时访问。Android 的 Keystore 生成 AES 密钥，私有偏好保存随机 IV 和 GCM 密文，以服务标识为附加认证数据。应用不把 Key 传给 Rust，不把原始响应和请求头写入数据库。清空历史与移除配置互相独立。切换和保存配置都不会发出探测请求。
 
 ### 流式事件和恢复
 
-聊天与旧协议的联网 start 使用 stream=true。原生传输层按空行切分 text/event-stream，保留完整 UTF-8 帧，seq 从 1 递增，逐帧等 Rust 事务提交。event 返回 `{"v":1,"finished":false,"preview":"已收到的文字"}`。重复或乱序帧不推进状态。终帧返回 `{"v":1,"finished":true}`，原生重新 list，避免再发 complete。服务若返回普通 JSON 则走 complete。
+仅非 Agent 的流式 start 使用 stream=true。原生传输层按空行切分 text/event-stream，保留完整 UTF-8 帧，seq 从 1 递增，逐帧等 Rust 事务提交。event 返回 `{"v":1,"finished":false,"preview":"已收到的文字"}`。重复或乱序帧不推进状态。终帧返回 `{"v":1,"finished":true}`，原生重新 list，避免再发 complete。服务若返回普通 JSON 则走 complete。
 
 - [Responses](https://developers.openai.com/api/docs/guides/streaming-responses) 增量只用于展示。收到 response.completed 后用最终 response 校验完整结果。
 - Chat Completions 累计文本或唯一工具参数，必须先有对应 finish_reason，再收到 [DONE]。中断或无效终帧不能保存成果。

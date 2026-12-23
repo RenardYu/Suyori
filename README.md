@@ -5,7 +5,9 @@
 
 **简体中文** · [English](README.en.md)
 
-Suyori 是 Android 和 iOS 上的个人助手。你可以在同一段对话里追问、查找文件、总结笔记和新建文本。
+**Suyori 是一款本地优先的手机 AI 助手。** 在 Android 和 iPhone 上，你可以直接提问，也可以让它读笔记、整理资料，再把结果写回手机。整个过程都在同一个对话里。
+
+Suyori 直接连接你选择的模型，无需电脑常驻或自建服务器。对话记录和附件副本保存在手机上，文件操作也在本机执行。
 
 ## 下载最新版 · 0.1.0 预览版 · 构建 11
 
@@ -14,21 +16,21 @@ Suyori 是 Android 和 iOS 上的个人助手。你可以在同一段对话里�
 
 **[历史版本下载（含最新版）](docs/downloads.md)**
 
+## 用 Suyori 做什么
+
+以下为构建 12 的功能预览。首次使用时点「选择模型」，填入 OpenAI 或 DeepSeek 的 API Key。
+
+- **直接聊天**　问「这段话怎么写更清楚？」然后接着修改。普通问答无需授权文件夹。
+- **带着文件提问**　点「＋」→「添加文件」，选中会议记录，输入「提取每个人的待办和截止日期」，一起发送。
+- **管理手机文件**　直接说「把刚才的待办写成待办.txt」，文件会存到本机的默认工作区。点「＋」→「工作区」，可以查看文件，也能为这段对话另选文件夹。
+
 <p>
-  <img src="docs/screenshots/ios-work.png" alt="iPhone 工作页" width="23%">
-  <img src="docs/screenshots/android-folder.png" alt="Android 授权目录" width="23%">
-  <img src="docs/screenshots/android-preview.png" alt="Android 文本预览" width="23%">
-  <img src="docs/screenshots/android-choices.png" alt="Android 模拟追问" width="23%">
+  <img src="docs/screenshots/android-attachment.png" alt="附件与文字一起发送" width="23%">
+  <img src="docs/screenshots/android-folder.png" alt="本机文件夹" width="23%">
+  <img src="docs/screenshots/ios-models.png" alt="选择模型" width="23%">
+  <img src="docs/screenshots/ios-access.png" alt="操作权限" width="23%">
 </p>
 
-## 在手机上操作文件
+发送时，消息和所附文件会交给所选模型，可能产生 API 费用。添加附件不会授予目录权限。删除、移动或覆盖文件前，Suyori 会在输入框上方显示具体操作，等你批准。
 
-1. 打开「模型配置」，填入 OpenAI 或 DeepSeek 的 API Key，选择支持工具调用的模型，点「保存并使用」。
-2. 在「工作」里点「＋」→「选择文件夹」，通过系统文件管理器授权。点文件名可在本机预览文本。
-3. 输入「总结一下笔记.txt」，再追问「把摘要保存为摘要.txt」。读取前点「允许一次」，核对新文件的内容后点「确认新建」。
-
-Agent 只操作当前目录。每次授权后，模型最多收到 100 项名称和类型，或一份 32 KiB 以内的 UTF-8 文本。写入仅支持新建 TXT，不能覆盖、移动或删除文件。
-
-对话以明文保存在本机。调用模型可能产生 API 费用。
-
-[开发与构建](docs/development.md) · [架构](docs/architecture.md) · [运行时协议](docs/contracts.md) · [Apache-2.0](LICENSE)
+[文件与权限](docs/contracts.md#附件与操作权限) · [开发与构建](docs/development.md) · [架构](docs/architecture.md) · [Apache-2.0](LICENSE)

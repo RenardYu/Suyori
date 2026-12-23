@@ -141,4 +141,55 @@ class DeviceAgentTest {
             assertTrue(inspect("chat", proposal("read_text_file", """{"name":"../a.txt"}""")).has("error"))
         } finally { db.delete() }
     }
+
+    @Test fun fileChangesEndTheTurnEvenWhenDenied() = runBlocking {
+        for (name in listOf("overwrite_text_file", "move_file", "delete_file")) {
+            var calls = 0
+            var operations = 0
+            runAgent("chat", JSONObject("""{"messages":[]}"""), {
+                check(++calls == 1)
+                val response = call("edit")
+                val tool = response.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+                    .getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function")
+                val args = JSONObject().put("name", "check.txt")
+                if (name == "overwrite_text_file") args.put("content", "新内容")
+                tool.put("name", name).put("arguments", args.toString())
+                response
+            }, { action ->
+                assertTrue(action is DeviceAction.Existing)
+                val prompt = ToolPrompt(action, Provider.DEEPSEEK)
+                prompt.confirm(null, null)
+                assertFalse(prompt.answer.isCompleted)
+                prompt.answer.complete(false)
+                assertFalse(prompt.answer.await())
+                operations++
+                JSONObject().put("status", "denied")
+            })
+            assertEquals(1, calls)
+            assertEquals(1, operations)
+        }
+    }
+
+    @Test fun filesAndTextUseOneUserMessage() {
+        val note = Attachment.read("笔记.md", "原文".byteInputStream())
+        val image = Attachment.read("a.jpeg", byteArrayOf(-1,-40,-1,0).inputStream())
+        val pdf = Attachment.read("说明.pdf", "%PDF-1.6".byteInputStream())
+        val command = Submission("work","请比较",Provider.OPENAI,"example",files = listOf(note, image)).command()
+        assertTrue(command.getString("goal").contains("笔记.md"))
+        assertFalse(command.toString().contains("原文"))
+        for (api in listOf("chat","responses")) {
+            val user = JSONObject().put("role","user").put("content", command.getString("goal"))
+            val body = JSONObject().put(if (api == "chat") "messages" else "input", org.json.JSONArray().put(user))
+            attachParts(body, api, listOf(note,image,pdf))
+            val parts = user.getJSONArray("content")
+            assertEquals(4, parts.length())
+            assertTrue(parts.getJSONObject(0).getString("text").contains("请比较"))
+            assertTrue(parts.getJSONObject(1).getString("text").contains("原文"))
+            assertEquals(if (api == "chat") "image_url" else "input_image",parts.getJSONObject(2).getString("type"))
+            assertEquals(if (api == "chat") "file" else "input_file",parts.getJSONObject(3).getString("type"))
+        }
+        assertTrue(runCatching { Attachment.read("../name", "a".byteInputStream()) }.isFailure)
+        assertTrue(runCatching { Attachment.read("a", "abc".byteInputStream(), 2) }.isFailure)
+        assertTrue(runCatching { Attachment.read("b", byteArrayOf(0).inputStream()) }.isFailure)
+    }
 }

@@ -676,6 +676,81 @@ fn file_calls_are_scoped_and_writes_have_a_single_receipt() {
 }
 
 #[test]
+fn file_changes_require_one_visible_name_and_end_the_turn() {
+    let db = Workspace::new();
+    let inspect = |tool: &str, args: Value| {
+        db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls",
+        "message":{"tool_calls":[{"type":"function","id":"file","function":{"name":tool,"arguments":args.to_string()}}]}}]}}))
+    };
+    for (tool, status, verb) in [
+        ("delete_file", "deleted", "已删除"),
+        ("move_file", "moved", "移到"),
+        ("overwrite_text_file", "overwritten", "已覆盖"),
+    ] {
+        let mut args = json!({"name":"笔记.md"});
+        if tool == "overwrite_text_file" {
+            args["content"] = json!("改好");
+        }
+        assert_eq!(inspect(tool, args.clone())["args"], args);
+        for bad in [
+            "",
+            "..",
+            "../笔记.md",
+            ".env",
+            "a/b",
+            "a\\b",
+            "注\u{202e}意",
+            "x\n",
+        ] {
+            let mut invalid = args.clone();
+            invalid["name"] = json!(bad);
+            assert!(inspect(tool, invalid)["error"].is_string());
+        }
+        for key in ["destination", "path", "approved", "recursive"] {
+            let mut extra = args.clone();
+            extra[key] = json!("yes");
+            assert!(inspect(tool, extra)["error"].is_string());
+        }
+        for platform in ["android", "ios"] {
+            let start=db.run(json!({"op":"start","grant":"once","agent":true,"platform":platform,"goal":"文件","model":"example"}));
+            assert!(start["request"]["tools"].to_string().contains(tool));
+            let ack = json!({"op":"file_result","id":start["tasks"][0]["id"],"name":"笔记.md","status":status});
+            let reply = db.run(ack.clone());
+            assert_eq!(reply["tasks"][0]["status"], "saved");
+            assert!(reply["tasks"][0]["text"].as_str().unwrap().contains(verb));
+            assert!(reply["request"].is_null());
+            assert!(db.run(ack)["error"].is_string());
+        }
+    }
+    for content in ["好".repeat(11000), "x\0".to_string()] {
+        assert!(
+            inspect("overwrite_text_file", json!({"name":"x","content":content}))["error"]
+                .is_string()
+        );
+    }
+    for status in [
+        "denied",
+        "unverified",
+        "changed",
+        "restored",
+        "exists",
+        "unsupported",
+    ] {
+        let start = db
+            .run(json!({"op":"start","grant":"once","agent":true,"goal":"测试","model":"example"}));
+        let result = db.run(
+            json!({"op":"file_result","id":start["tasks"][0]["id"],"name":"a","status":status}),
+        );
+        assert_eq!(result["tasks"][0]["status"], "saved");
+        assert!(result["request"].is_null());
+        assert!(!result["tasks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已删除"));
+    }
+}
+
+#[test]
 fn streamed_agent_keeps_arguments_private_and_orders_activity() {
     let db = Workspace::new();
     let start = db
@@ -737,4 +812,18 @@ fn work_stream_rejects_missing_frames_and_hides_responses_arguments() {
         db.run(json!({"op":"agent_frame","api":"chat","seq":1,"frame":"data: [DONE]"}))["error"]
             .is_string()
     );
+}
+
+#[test]
+fn existing_chat_can_use_the_same_agent_without_a_new_thread() {
+    let db = Workspace::new();
+    db.run(json!({"op":"start","kind":"chat","grant":"once","goal":"你好","model":"example"}));
+    db.run(json!({"op":"complete","id":1,"response":{"choices":[{"finish_reason":"stop","message":{"content":"你好呀"}}]}}));
+    let next = db.run(json!({"op":"start","kind":"chat","thread":1,"grant":"once","agent":true,"goal":"看看文件","model":"example"}));
+    assert_eq!(next["tasks"][0]["thread"], 1);
+    assert!(next["request"]["messages"].to_string().contains("你好呀"));
+    assert!(next["request"]["tools"].to_string().contains("move_file"));
+    let result = db.run(json!({"op":"file_result","id":2,"name":"笔记.md","status":"denied"}));
+    assert_eq!(result["tasks"][0]["thread"], 1);
+    assert_eq!(result["tasks"][0]["status"], "saved");
 }

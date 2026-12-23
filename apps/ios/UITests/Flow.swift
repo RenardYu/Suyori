@@ -1,12 +1,26 @@
 import XCTest
 
 final class Flow: XCTestCase {
+    private func capture(_ name: String) {
+        let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        image.name = name
+        image.lifetime = .keepAlways
+        add(image)
+    }
+
     func testFileBrowserAndModelSelection() throws {
         let app = XCUIApplication()
         app.launch()
         XCTAssertTrue(app.buttons["files"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["tab-chat"].exists)
+        XCTAssertFalse(app.buttons["tab-work"].exists)
+        capture("ios-work")
         app.buttons["files"].tap()
+        XCTAssertTrue(app.buttons["添加文件"].waitForExistence(timeout: 4))
+        app.buttons["工作区"].tap()
         XCTAssertTrue(app.buttons["选择文件夹"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["默认工作区"].exists)
+        capture("ios-files")
         app.buttons["完成"].tap()
         XCTAssertTrue(app.buttons["models"].waitForExistence(timeout: 5))
         guard app.buttons["models"].label.contains("选择模型") else { throw XCTSkip("设备已有配置") }
@@ -15,6 +29,8 @@ final class Flow: XCTestCase {
         app.buttons["start"].tap()
         XCTAssertTrue(app.buttons["choose-openai"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["offline"].exists)
+        XCTAssertFalse(app.staticTexts["WorkBuddy"].exists)
+        capture("ios-models")
         app.buttons["完成"].tap()
         XCTAssertFalse(app.buttons["approve"].exists)
         XCTAssertTrue(app.buttons["start"].isEnabled)
@@ -51,7 +67,7 @@ extension Flow {
         app.launch()
         XCTAssertTrue(models.waitForExistence(timeout: 6))
         XCTAssertTrue(models.label.contains("ChatGPT"))
-        XCTAssertTrue(app.buttons["permissions"].label.contains("标准权限"))
+        XCTAssertTrue(app.buttons["permissions"].label.contains("请求批准"))
         for provider in ["deepseek", "openai"] {
             models.tap()
             app.buttons["edit-" + provider].tap()
@@ -70,19 +86,25 @@ extension Flow {
         app.launch()
         let access = app.buttons["permissions"]
         XCTAssertTrue(access.waitForExistence(timeout: 8))
-        guard access.label.contains("标准权限") else { throw XCTSkip("设备已有自定义权限") }
+        guard access.label.contains("请求批准") else { throw XCTSkip("设备已有自定义权限") }
         access.tap()
-        XCTAssertTrue(app.buttons["mode-standard"].waitForExistence(timeout: 5))
-        app.buttons["mode-local"].tap()
-        app.buttons["done-access"].tap()
-        XCTAssertTrue(access.label.contains("仅本机"))
+        XCTAssertTrue(app.buttons["mode-ask"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["mode-local"].exists)
+        capture("ios-access")
+        app.buttons["mode-assisted"].tap()
+        XCTAssertTrue(access.waitForExistence(timeout: 5))
+        XCTAssertTrue(access.label.contains("帮我批准"))
         app.buttons["models"].tap()
-        XCTAssertTrue(app.buttons["mode-standard"].waitForExistence(timeout: 5))
-        app.buttons["mode-standard"].tap()
-        app.buttons["done-access"].tap()
-        XCTAssertTrue(access.label.contains("标准权限"))
+        XCTAssertTrue(app.buttons["choose-openai"].waitForExistence(timeout: 5))
+        app.buttons["完成"].tap()
+        access.tap()
+        app.buttons["mode-full"].tap()
+        app.alerts.buttons["取消"].tap()
+        app.buttons["mode-ask"].tap()
+        XCTAssertTrue(access.label.contains("请求批准"))
         app.buttons["drawer"].tap()
         XCTAssertTrue(app.buttons["search"].waitForExistence(timeout: 5))
+        capture("ios-drawer")
         app.buttons["search"].tap()
         let field = app.textFields["搜索最近 30 条"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))

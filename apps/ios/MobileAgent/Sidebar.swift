@@ -47,7 +47,7 @@ struct Sidebar: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !searching {
                         entry(.models, "slider.horizontal.3", "模型配置", store.effective?.label ?? "选择模型")
-                        entry(.access, "checkmark.shield", "权限管理", store.mode.label)
+                        entry(.access, "checkmark.shield", "操作权限", store.mode.label)
                         Divider().padding(.vertical, 18)
                     }
                     Text(searching ? "搜索结果" : "最近记录").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 6)
@@ -73,7 +73,7 @@ struct Sidebar: View {
                             .confirmationDialog("清空全部历史？", isPresented: $clearing, titleVisibility: .visible) {
                                 Button("清空历史", role: .destructive) { Task { await store.clearHistory() } }
                             } message: {
-                                Text("所有已结束的聊天和工作记录都会从本机删除，包括最近 30 条以外的记录。")
+                                Text("所有已结束的对话记录都会从本机删除，包括最近 30 条以外的记录。")
                             }
                     }
                 }

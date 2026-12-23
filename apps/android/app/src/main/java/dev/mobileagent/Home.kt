@@ -47,7 +47,7 @@ internal fun Home(store: Workspace = viewModel()) {
         close()
         if (next == Panel.MODELS && store.active != null) {
             store.error = "请先完成或取消当前任务，再切换模型。"
-        } else panel = if (next == Panel.MODELS && store.mode == AccessMode.LOCAL) Panel.ACCESS else next
+        } else panel = next
     }
     LaunchedEffect(drawer.isOpen) {
         if (drawer.isOpen) store.checkUpdates()
@@ -61,25 +61,11 @@ internal fun Home(store: Workspace = viewModel()) {
                 Surface(shape = CircleShape, shadowElevation = 2.dp, color = Color.White) {
                     IconButton({ focus.clearFocus(); scope.launch { drawer.open() } }) { Glyph("菜单") }
                 }
-                Row(Modifier.background(Color(0xFFE9E9EB), CircleShape).padding(4.dp)) {
-                    listOf("chat" to "聊天", "work" to "工作").forEach { (id, label) ->
-                        val selected = store.kind == id
-                        Box(Modifier.clip(CircleShape).background(if (selected) Color.White else Color.Transparent)
-                            .clickable { if (!selected) store.switchTab(id) }
-                            .size(84.dp, 40.dp), contentAlignment = Alignment.Center) {
-                            Text(label, color = ink, fontSize = 16.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
-                        }
-                    }
-                }
+                Text("Suyori", fontSize = 18.sp, color = ink, fontWeight = FontWeight.SemiBold)
                 IconButton({ store.open(store.active); focus.clearFocus() }) { Glyph(if (store.active == null) "新建" else "当前任务") }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (current != null) key(current.thread) { Conversation(store, current) }
-                else if (!store.cloud) {
-                    TextButton({ show(Panel.MODELS) }) {
-                        Text(if (store.mode == AccessMode.LOCAL) "仅本机模式 · 调整权限" else "选择模型")
-                    }
-                }
             }
             val active = store.active
             if (active != null && current != active) {
@@ -96,7 +82,7 @@ internal fun Home(store: Workspace = viewModel()) {
         Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
-            text = { Text("所有已结束的聊天和工作记录都会从本机删除，包括最近 30 条以外的记录。") },
+            text = { Text("所有已结束的对话记录都会从本机删除，包括最近 30 条以外的记录。") },
             confirmButton = { TextButton({ panel = null; store.clearHistory() }) { Text("清空历史", color = Color.Red) } },
             dismissButton = { TextButton({ panel = null }) { Text("取消") } })
         null -> Unit
@@ -153,7 +139,7 @@ private fun Turn(store: Workspace, job: Record) {
             .background(mist, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp, vertical = 12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (live) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "历史记录" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else job.label,
+            Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "历史记录" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else if (live && store.tool != null) "等你选择" else job.label,
                 Modifier.padding(start = if (live) 8.dp else 0.dp), color = quiet, fontSize = 13.sp)
         }
         val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
@@ -172,40 +158,57 @@ private fun Turn(store: Workspace, job: Record) {
                 }
             } else Text(body, lineHeight = 26.sp)
         }
-        if (live) store.tool?.let { prompt ->
-            if (prompt.action is DeviceAction.Files) FilePrompt(store, prompt, prompt.action)
-            else key(prompt) {
-                val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-                    prompt.answer.complete(PhotoCount.available(context))
-                }
-                Text(prompt.action.label)
-                Text(if (prompt.action is DeviceAction.Open) "仅打开页面，设置由你修改。"
-                    else "仅将这次查询的数值发给 ${prompt.provider.label} 继续回答。", color = quiet, fontSize = 13.sp)
-                Row {
-                    Button({
-                        if (prompt.action is DeviceAction.Images && !PhotoCount.available(context)) {
-                            photos.launch(PhotoCount.permissions)
-                        } else prompt.answer.complete(true)
-                    }) { Text("允许一次") }
-                    TextButton({ prompt.answer.complete(false) }) { Text("拒绝") }
-                }
-            }
+        if (job.status == "failed") Text(job.failure.ifBlank { "未能完成这次请求。" }, color = amber)
+        if (!live && !playing && !job.active) Row(verticalAlignment = Alignment.CenterVertically) {
+            if (job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
+                store.input = job.goal
+            }, enabled = store.active == null && store.input.isEmpty()) { Text("重新使用输入") }
+            if (job.status == "saved") TextButton({
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, job.text)
+                context.startActivity(Intent.createChooser(send, "分享"))
+            }) { Text("分享") }
         }
-        if (job.status == "failed") Text(job.failure.ifBlank { "旧版未记录具体失败原因。" }, color = amber)
-        if (job.status == "review") Text(if (store.cloud) "可直接输入修改意见，确认后保存到本机" else "确认后保存到本机", color = quiet, fontSize = 13.sp)
-        if (job.status == "planning" && !live) Text("仅保留已收到的预览。取消后可重新使用输入。")
-        if (!live && !playing) Row(verticalAlignment = Alignment.CenterVertically) {
-            if (job.active) {
-                if (job.status == "review") Button({ store.approve(job.id) }, enabled = !store.busy) { Text("确认保存") }
-                TextButton({ store.cancel(job.id) }, enabled = !store.busy) { Text("取消任务", color = quiet) }
-            } else {
-                if (job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
-                    store.input = job.goal
-                }, enabled = store.active == null && store.input.isEmpty()) { Text("重新使用输入") }
-                if (job.status == "saved" && store.sharing) TextButton({
-                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, job.text)
-                    context.startActivity(Intent.createChooser(send, "分享"))
-                }) { Text("分享") }
+    }
+}
+
+@Composable
+private fun ApprovalMenu(store: Workspace) {
+    val job = store.active?.takeIf { it.thread == store.current } ?: return
+    val prompt = store.tool
+    if (prompt == null && (store.waiting || store.busy)) return
+    val focus = LocalFocusManager.current
+    LaunchedEffect(job.id, prompt) { focus.clearFocus() }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), color = Color.White,
+        shadowElevation = 5.dp) {
+        key(job.id, prompt) {
+            Column(Modifier.heightIn(max = 350.dp).verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (prompt == null) {
+                    val draft = job.status == "review"
+                    Text(if (draft) "要把这份清单保存在本机吗？" else "上次回复中断了，已收到的文字会保留。")
+                    Row {
+                        if (draft) Button({ store.approve(job.id) }) { Text("保留清单") }
+                        TextButton({ store.cancel(job.id) }) { Text(if (draft) "放弃保存" else "结束这次回复") }
+                    }
+                } else if (prompt.action is DeviceAction.Files) FilePrompt(store, prompt, prompt.action)
+                else {
+                    val context = LocalContext.current
+                    val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                        prompt.answer.complete(PhotoCount.available(context))
+                    }
+                    val opening = prompt.action is DeviceAction.Open
+                    Text(prompt.action.label + "？", fontWeight = FontWeight.SemiBold)
+                    Text(if (opening) "仅打开页面，设置由你修改。"
+                        else "仅将这次查询的数值发给 ${prompt.provider.label} 继续回答。", color = quiet, fontSize = 13.sp)
+                    Row {
+                        Button({
+                            if (prompt.action is DeviceAction.Images && !PhotoCount.available(context)) {
+                                photos.launch(PhotoCount.permissions)
+                            } else prompt.answer.complete(true)
+                        }) { Text(if (opening) "打开设置" else "查询并发送") }
+                        TextButton({ prompt.answer.complete(false) }) { Text(if (opening) "不打开" else "不查询") }
+                    }
+                }
             }
         }
     }
@@ -226,7 +229,7 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                 Text(question.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 12.dp))
                 question.options.forEach { answer ->
                     HorizontalDivider(color = mist)
-                    Text(answer, Modifier.fillMaxWidth().clickable(enabled = store.input.isEmpty() && store.active == null) {
+                    Text(answer, Modifier.fillMaxWidth().clickable(enabled = store.input.isEmpty() && store.attachments.isEmpty() && store.active == null) {
                         showOptions = false
                         store.input = answer
                         store.send({}, { show(Panel.MODELS) }, fromOption = true)
@@ -240,29 +243,50 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
             }
         }
     }
-    val chat = store.kind == "chat"
+    ApprovalMenu(store)
     val canSend = store.canSend
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         store.photosGranted()
     }
     val live = store.waiting
+    var adding by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+        if (it.isNotEmpty()) store.attach(it)
+    }
     Surface(Modifier.fillMaxWidth().padding(vertical = 12.dp), color = Color.White,
         shape = RoundedCornerShape(28.dp), shadowElevation = 6.dp) {
         Column(Modifier.padding(6.dp)) {
+            if (store.attachments.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(start = 10.dp, top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                store.attachments.forEach { file ->
+                    InputChip(selected = false, onClick = { store.removeAttachment(file) }, enabled = !store.busy,
+                        label = { Text(file.name, Modifier.widthIn(max = 175.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        trailingIcon = { Text("×", fontSize = 18.sp) })
+                }
+            }
             BasicTextField(store.input, { store.input = it }, Modifier.fillMaxWidth().focusRequester(fieldFocus).padding(horizontal = 14.dp, vertical = 12.dp),
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink, fontSize = 17.sp),
                 maxLines = 5, decorationBox = { field ->
                     Box {
                         if (store.input.isEmpty()) Text(when {
                             store.current != null -> "继续追问…"
-                            chat -> "想问点什么？"
-                            else -> "描述你想完成的事…"
+                            else -> "问点什么，或描述想做的事…"
                         }, color = Color(0xFF87898F), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         field()
                     }
                 })
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton({ show(Panel.FILES) }, enabled = !store.busy && !live) { Glyph("添加") }
+                Box {
+                    IconButton({ adding = true }, enabled = !store.busy && !live) { Glyph("添加") }
+                    DropdownMenu(expanded = adding, onDismissRequest = { adding = false }) {
+                        DropdownMenuItem(text = { Text("添加文件") }, onClick = {
+                            adding = false
+                            try { picker.launch(arrayOf("*/*")) }
+                            catch (_: android.content.ActivityNotFoundException) { store.error = "系统文件选择器不可用" }
+                        })
+                        DropdownMenuItem(text = { Text("工作区") }, onClick = { adding = false; show(Panel.FILES) })
+                    }
+                }
                 Text(store.mode.label, Modifier.clickable { show(Panel.ACCESS) }.padding(vertical = 6.dp).background(mist, CircleShape)
                     .padding(horizontal = 10.dp, vertical = 7.dp), color = ink, fontSize = 13.sp)
                 Spacer(Modifier.width(6.dp))

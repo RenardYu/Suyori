@@ -35,7 +35,7 @@ private struct Home: View {
         if destination == .models && store.active != nil {
             store.error = "请先完成或取消当前任务，再切换模型。"
         } else {
-            panel = destination == .models && store.mode == .local ? .access : destination
+            panel = destination
         }
     }
 
@@ -47,8 +47,6 @@ private struct Home: View {
                 Group {
                     if let job = store.tasks.first(where: { $0.thread == store.current }) {
                         Conversation(store: store, job: job).id(job.thread)
-                    } else if store.kind == .chat && !store.cloud {
-                        Button(store.mode == .local ? "仅本机模式 · 调整权限" : "选择模型") { show(.models) }
                     } else { Color.clear }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle()).simultaneousGesture(TapGesture().onEnded { editing = false })
@@ -98,18 +96,7 @@ private struct Home: View {
                     .shadow(color: .black.opacity(0.06), radius: 13, y: 3)
             }.accessibilityLabel("菜单").accessibilityIdentifier("drawer")
             Spacer()
-            HStack(spacing: 0) {
-                ForEach(ActivityKind.allCases, id: \.self) { kind in
-                    let selected = kind == store.kind
-                    Button {
-                        if !selected { store.switchTab(kind) }
-                    } label: {
-                        Text(kind.label).font(.body.weight(selected ? .medium : .regular))
-                            .frame(width: 82, height: 39).background(selected ? Color.white : .clear, in: Capsule())
-                            .contentShape(Capsule())
-                    }.accessibilityIdentifier("tab-" + kind.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }.padding(4).background(Color(white: 0.919), in: Capsule())
+            Text("Suyori").font(.headline)
             Spacer()
             Button {
                 editing = false

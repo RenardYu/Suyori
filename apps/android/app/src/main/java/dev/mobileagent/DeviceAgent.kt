@@ -17,7 +17,12 @@ internal sealed class DeviceAction(val label: String) {
     sealed class Files(label: String) : DeviceAction(label)
     data object ListFiles : Files("查看文件夹中的文件")
     data class ReadFile(val name: String) : Files("读取「${name}」")
-    data class CreateFile(val name: String, val content: String) : Files("新建「${name}」")
+    sealed class Write(open val name: String, val verb: String) : Files("$verb「$name」")
+    data class CreateFile(override val name: String, val content: String) : Write(name, "新建")
+    sealed class Existing(override val name: String, verb: String) : Write(name, verb)
+    data class Overwrite(override val name: String, val content: String) : Existing(name, "覆盖")
+    data class Move(override val name: String) : Existing(name, "移动")
+    data class Delete(override val name: String) : Existing(name, "删除")
     data object Battery : DeviceAction("读取当前电量")
     data object Storage : DeviceAction("读取内部存储可用空间")
     data class Open(val page: Page) : DeviceAction("打开${page.title}设置")
@@ -29,12 +34,15 @@ internal sealed class DeviceAction(val label: String) {
         APP("app", "本应用", Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
     }
 
-    fun execute(context: Context, folder: LocalFolder? = null): JSONObject {
+    fun execute(context: Context, folder: LocalFolder? = null, review: FileReview? = null,
+                destination: LocalFolder? = null): JSONObject {
         val result = JSONObject()
         return when (this) {
             ListFiles -> checkNotNull(folder).list(context.contentResolver)
             is ReadFile -> result.put("text", checkNotNull(folder).read(context.contentResolver, name))
             is CreateFile -> result.put("status", checkNotNull(folder).create(context.contentResolver, this))
+            is Existing -> result.put("status", checkNotNull(folder).change(context.contentResolver, this,
+                checkNotNull(review), destination))
             is Images -> {
                 val counts = PhotoCount.query(context, "最近${days}天")
                 result.put("daily_counts", counts.getJSONArray("days"))
@@ -60,13 +68,16 @@ internal sealed class DeviceAction(val label: String) {
         fun parse(name: String, args: JSONObject): DeviceAction {
             require(args.length() == when (name) {
                 "list_files" -> 0
-                "create_text_file" -> 2
+                "create_text_file", "overwrite_text_file" -> 2
                 else -> 1
             })
             return when (name) {
                 "list_files" -> ListFiles
                 "read_text_file" -> ReadFile(args.get("name") as String)
                 "create_text_file" -> CreateFile(args.get("name") as String, args.get("content") as String)
+                "overwrite_text_file" -> Overwrite(args.get("name") as String, args.get("content") as String)
+                "move_file" -> Move(args.get("name") as String)
+                "delete_file" -> Delete(args.get("name") as String)
                 "count_images" -> Images((args.get("days") as Int).also { require(it in 1..31) })
                 "device_status" -> when (args.get("metric")) {
                     "battery" -> Battery
@@ -82,6 +93,18 @@ internal sealed class DeviceAction(val label: String) {
 
 internal class ToolPrompt(val action: DeviceAction, val provider: Provider) {
     val answer = CompletableDeferred<Boolean>()
+    var review: FileReview? = null
+        private set
+    var destination: LocalFolder? = null
+        private set
+
+    fun confirm(snapshot: FileReview?, target: LocalFolder?) {
+        if (answer.isCompleted || (action is DeviceAction.Existing && snapshot == null) ||
+            (action is DeviceAction.Move && target == null)) return
+        review = snapshot
+        destination = target
+        answer.complete(true)
+    }
 }
 
 internal fun inspect(api: String, response: JSONObject): JSONObject {
@@ -115,7 +138,7 @@ internal suspend fun runAgent(
         val action = DeviceAction.parse(step.getString("name"), step.getJSONObject("args"))
         require(actions.add(action))
         val receipt = perform(action)
-        if (action is DeviceAction.CreateFile) return JSONObject()
+        if (action is DeviceAction.Write) return JSONObject()
         val output = receipt.toString()
         input.put(if (responses) JSONObject().put("type", "function_call_output").put("call_id", id).put("output", output)
             else JSONObject().put("role", "tool").put("tool_call_id", id).put("content", output))

@@ -45,7 +45,7 @@ internal fun Glyph(name: String, tint: Color = ink) {
                     drawCircle(tint,3f,Offset(10f,7f),style=Stroke(2f))
                     drawCircle(tint,3f,Offset(14f,17f),style=Stroke(2f))
                 }
-                "权限管理" -> {
+                "操作权限" -> {
                     line(3,6,12,2); line(12,2,21,6); line(21,6,20,16); line(20,16,12,22)
                     line(12,22,4,16); line(4,16,3,6); line(8,12,11,15); line(11,15,16,9)
                 }
@@ -88,7 +88,7 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                 placeholder = { Text("搜索最近 30 条") }, shape = CircleShape, singleLine = true)
             LazyColumn(Modifier.weight(1f).padding(top = 16.dp)) {
                 if (!search) {
-                    items(listOf("模型配置" to Panel.MODELS, "权限管理" to Panel.ACCESS)) { (label, panel) ->
+                    items(listOf("模型配置" to Panel.MODELS, "操作权限" to Panel.ACCESS)) { (label, panel) ->
                         Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(label)
                             Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 17.sp, color = ink)
@@ -125,27 +125,34 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
     ModalBottomSheet(onDismissRequest = close, containerColor = Color.White,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 10.dp)) {
-            Text("权限管理", fontWeight = FontWeight.Bold, fontSize = 22.sp, modifier = Modifier.padding(12.dp))
+            Text("何时需要你批准？", fontWeight = FontWeight.Bold, fontSize = 22.sp, modifier = Modifier.padding(12.dp))
             if (store.waiting) Text("停止接收后可更改权限。", Modifier.padding(12.dp), color = quiet)
+            var confirmFull by remember { mutableStateOf(false) }
+            if (confirmFull) AlertDialog(onDismissRequest = { confirmFull = false },
+                title = { Text("允许自动读写？") },
+                text = { Text("当前工作区里的名称和文本可直接发给模型，也可新建 TXT。切换对话、工作区或重启后恢复逐次询问。") },
+                confirmButton = { TextButton({ store.setAccess(AccessMode.FULL); confirmFull = false; close() }) {
+                    Text("允许", color = amber)
+                } },
+                dismissButton = { TextButton({ confirmFull = false }) { Text("取消") } })
             AccessMode.entries.forEach { mode ->
                 val selected = mode == store.mode
+                val tint = if (mode == AccessMode.FULL) amber else ink
                 Row(Modifier.fillMaxWidth().background(if (selected) mist else Color.Transparent, RoundedCornerShape(18.dp))
-                    .clickable(enabled = !store.waiting && !store.busy) { store.setAccess(mode) }.padding(14.dp),
+                    .clickable(enabled = !store.waiting && !store.busy) {
+                        if (mode == AccessMode.FULL && !selected) confirmFull = true
+                        else { store.setAccess(mode); close() }
+                    }.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(mode.label, color = ink, fontWeight = FontWeight.SemiBold)
+                        Text(mode.label, color = tint, fontWeight = FontWeight.SemiBold)
                         Text(mode.detail, fontSize = 13.sp, color = quiet)
                     }
-                    if (selected) Text("✓", color = accent)
+                    if (selected) Text("✓", color = if (mode == AccessMode.FULL) amber else accent)
                 }
             }
-            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = mist)
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("显示系统分享入口", Modifier.weight(1f))
-                Switch(checked = store.sharing, onCheckedChange = store::allowSharing)
-            }
-            Text("对话保存在本机。分享时由你选择接收方。", Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
-            Button(close, Modifier.fillMaxWidth().padding(12.dp)) { Text("完成") }
+            Text("仅限当前工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。",
+                Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
         }
     }
 }
@@ -155,7 +162,6 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
 internal fun UpdateSheet(store: Workspace, close: () -> Unit) {
     val updates = store.updates
     val uri = LocalUriHandler.current
-    val local = store.mode == AccessMode.LOCAL
     val newer = updates.newer
     var openFailed by remember { mutableStateOf(false) }
     val page = newer?.page ?: releasesPage
@@ -165,13 +171,13 @@ internal fun UpdateSheet(store: Workspace, close: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.app_name), fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             Text("当前版本 v${BuildConfig.VERSION_NAME} · 构建 ${BuildConfig.VERSION_CODE}", color = quiet)
-            Text(if (local) "仅本机模式已暂停自动检查。" else updates.message)
+            Text(updates.message)
             Text("在 GitHub 下载以 suyori- 开头的新版 APK，打开后选择「更新」。无需卸载。", color = quiet, fontSize = 14.sp)
             if (openFailed) SelectionContainer { Text(page, color = accent) }
             Button({ openFailed = runCatching { uri.openUri(page) }.isFailure }, Modifier.fillMaxWidth()) {
                 Text(if (newer == null) "查看 GitHub 发布页" else "前往 GitHub · 构建 ${newer.code}")
             }
-            if (!local) TextButton({ store.checkUpdates(manual = true) }, Modifier.fillMaxWidth(),
+            TextButton({ store.checkUpdates(manual = true) }, Modifier.fillMaxWidth(),
                 enabled = !updates.checking) { Text("检查更新") }
         }
     }

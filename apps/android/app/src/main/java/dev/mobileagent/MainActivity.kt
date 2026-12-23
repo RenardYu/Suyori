@@ -92,9 +92,8 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
                         if (!configured) "＋ 添加" else if (store.selected == item) "使用中" else "切换",
                         { if (configured) applyChange { it.select(item) } else editing = item },
                         if (configured) ({ editing = item }) else null)
-                    HorizontalDivider(color = paper)
+                    if (item != Provider.entries.last()) HorizontalDivider(color = paper)
                 }
-                ServiceRow("W", Color(0xFF8054CE), "WorkBuddy", "需要官方应用授权", "待接入", null)
             } else {
                 var draft by remember(provider) { mutableStateOf("") }
                 var deleting by remember { mutableStateOf(false) }

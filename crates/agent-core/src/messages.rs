@@ -70,8 +70,9 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
             return Ok(Err("找不到同类型的会话，请重新打开"));
         }
     }
-    if agent && (streaming || chat || model.is_empty()) {
-        return Ok(Err("手机工具需要工作模式和已配置的模型"));
+    // 已有聊天保留原会话键，追问走与新会话相同的工具循环。
+    if agent && (streaming || (chat && thread.is_none()) || model.is_empty()) {
+        return Ok(Err("请检查会话和模型配置"));
     }
     if model.is_empty() {
         return Ok(Err("请先选择模型"));
@@ -81,13 +82,13 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     }
     let history = if let Some(id) = thread {
         let Some(history) = conversations::context(tx, id, provider.id(), model)? else {
-            return Ok(Err("请切回原服务或新建会话。旧版会话需选择原模型。"));
+            return Ok(Err("请切回原模型或新建对话。"));
         };
         history
     } else {
         Vec::new()
     };
-    let (route, mut body) = provider::request(&provider, model, goal, chat, history);
+    let (route, mut body) = provider::request(&provider, model, goal, chat && !agent, history);
     if agent {
         provider::enable_agent(&mut body, route, platform);
     }
@@ -129,7 +130,7 @@ pub fn complete(
         .flatten();
     let (draft, error) = if let Some(failure) = failure {
         (None, Some(failure.message()))
-    } else if kind == "chat" || reply.is_some() {
+    } else if (kind == "chat" && !agent) || reply.is_some() {
         if let Some(text) = reply {
             return tx.execute("UPDATE tasks SET status='saved', artifact=?, stream_state=NULL, preview=NULL WHERE id=? AND status='planning'",params![text,id]);
         }

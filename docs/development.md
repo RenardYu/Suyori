@@ -44,7 +44,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 ### 文件测试
 
-常规 Android 测试跳过交互式文件夹测试。要验证系统文件读写，在独立的 API 35 测试模拟器创建 Documents/Suyori11，放入包含 Suyori 字样的 UTF-8 文件 check.txt，安装调试 APK 和测试 APK 后执行以下命令。测试应用启动后，在 60 秒内点「＋」，选择这个测试目录并授予系统权限。测试在其中新建唯一命名的 TXT 文件，确认同名写入被拒绝，再回读原始文本。
+常规 Android 测试跳过交互式文件夹测试。要验证系统文件读写，在独立的 API 35 测试模拟器创建 Documents/Suyori11，放入包含 Suyori 字样的 UTF-8 文件 check.txt，安装调试 APK 和测试 APK 后执行以下命令。测试应用启动后，在 60 秒内点「＋」→「工作区」→「选择文件夹」，选择这个测试目录并授予系统权限。测试仅对随机新建的 TXT 执行覆盖、移动和删除，核对同名保护、过期授权拒绝、从默认工作区移出及回读结果。
 
 ```bash
 adb shell am instrument -w -e folderTest Suyori11 dev.suyori.test/androidx.test.runner.AndroidJUnitRunner

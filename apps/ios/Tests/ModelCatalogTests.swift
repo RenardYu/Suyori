@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import MobileAgent
 
 final class ModelCatalogTests: XCTestCase {
@@ -71,11 +72,48 @@ extension ModelCatalogTests {
 }
 
 extension ModelCatalogTests {
-    func testLegacyAccessModes() {
-        for value in [nil, "ask", "direct", "standard"] {
-            XCTAssertEqual(AccessMode.restore(value), .standard)
+    func testAccessApprovalScope() {
+        for mode in AccessMode.allCases {
+            XCTAssertEqual(mode.allows(.list), mode != .ask)
+            XCTAssertEqual(mode.allows(.read), mode == .full)
+            XCTAssertEqual(mode.allows(.create), mode == .full)
+            for action in [FileAction.overwrite, .move, .delete] {
+                XCTAssertFalse(mode.allows(action))
+            }
         }
-        XCTAssertEqual(AccessMode.restore("local"), .local)
+    }
+
+    func testChangesOnTemporaryFiles() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? manager.removeItem(at: root) }
+        let target = root.appending(path: "目标")
+        try manager.createDirectory(at: target, withIntermediateDirectories: true)
+        let source = LocalFolder(root: root)
+        let destination = LocalFolder(root: target)
+        func prompt(_ action: FileAction, name: String = "笔记.txt") -> FilePrompt {
+            FilePrompt(action: action, name: name, content: "短", provider: .deepseek)
+        }
+        let edit = prompt(.overwrite), move = prompt(.move), delete = prompt(.delete)
+        XCTAssertThrowsError(try source.review(edit))
+        XCTAssertThrowsError(try source.review(prompt(.delete, name: "目标")))
+        try manager.createSymbolicLink(at: root.appending(path: "链接"), withDestinationURL: target)
+        XCTAssertThrowsError(try source.review(prompt(.move, name: "链接")))
+        XCTAssertEqual(try source.create(edit.name, content: "原始文件"), "created")
+        let old = try source.review(edit)
+        XCTAssertEqual(try source.change(edit, review: old, destination: nil), "overwritten")
+        XCTAssertEqual(try source.read(edit.name), "短")
+        XCTAssertEqual(try source.change(edit, review: old, destination: nil), "changed")
+        XCTAssertEqual(try destination.create(edit.name, content: "同名"), "created")
+        let current = try source.review(move)
+        XCTAssertEqual(try source.change(move, review: current, destination: destination), "exists")
+        XCTAssertEqual(try destination.read(edit.name), "同名")
+        XCTAssertEqual(try destination.change(delete, review: destination.review(delete), destination: nil), "deleted")
+        XCTAssertEqual(try source.change(move, review: current, destination: destination), "moved")
+        XCTAssertThrowsError(try source.read(edit.name))
+        XCTAssertEqual(try destination.read(edit.name), "短")
+        XCTAssertEqual(try destination.change(delete, review: destination.review(delete), destination: nil), "deleted")
+        XCTAssertTrue(try destination.entries().isEmpty)
     }
 
     @MainActor
@@ -94,14 +132,14 @@ extension ModelCatalogTests {
             XCTAssertFalse(String(describing: request["tools"]).contains("save_checklist"))
             return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"回答结束"}}]}"#.utf8)
         }
-        guard store.configured.isEmpty, store.mode == .standard,
+        guard store.configured.isEmpty, store.mode == .ask,
               UserDefaults.standard.string(forKey: Provider.openai.modelPreference) == nil else {
             throw XCTSkip("已有配置")
         }
         guard store.save(UUID().uuidString, model: "example", for: .openai) else { return XCTFail("测试配置创建失败") }
         defer { _ = store.remove(.openai) }
-        for kind in [ActivityKind.chat, .work] {
-            store.open(nil, kind: kind)
+        for _ in 0..<2 {
+            store.open(nil)
             store.input = "测试"
             await store.send()
             for _ in 0..<200 where store.waiting || store.busy {
@@ -130,14 +168,65 @@ extension ModelCatalogTests {
 
 extension ModelCatalogTests {
     @MainActor
-    func testSeparateDrafts() {
-        let store = Workspace()
-        store.input = "工作"
-        store.open(nil, kind: .chat)
-        XCTAssertEqual(store.input, "")
-        store.input = "聊天"
-        store.open(nil, kind: .work)
-        XCTAssertEqual(store.input, "工作")
+    func testAttachmentsAndMessageShareOnlyOneTurn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appending(path: "笔记.md")
+        try Data("临时测试内容".utf8).write(to: file)
+        var calls = 0
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            calls += 1
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            if calls == 1 {
+                let parts = try XCTUnwrap(messages.last?["content"] as? [[String: String]])
+                XCTAssertEqual(parts.count, 2)
+                XCTAssertTrue(parts[0]["text"]?.contains("帮我总结") == true)
+                XCTAssertTrue(parts[1]["text"]?.contains("临时测试内容") == true)
+                XCTAssertFalse(String(describing: request).contains(directory.path))
+            } else {
+                XCTAssertFalse(String(describing: request).contains("临时测试内容"))
+            }
+            return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"已收到"}}]}"#.utf8)
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        await store.attach([file])
+        XCTAssertTrue(store.canSend)
+        store.removeAttachment(try XCTUnwrap(store.attachments.first))
+        XCTAssertFalse(store.canSend)
+        store.input = "帮我总结"
+        await store.attach([file])
+        XCTAssertEqual(calls, 0)
+        try Data("后来改过".utf8).write(to: file)
+        await store.send()
+        for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(store.attachments.isEmpty)
+        XCTAssertTrue(store.tasks.first?.goal.contains("笔记.md") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appending(path: "attachments").path))
+        store.input = "继续"
+        await store.send()
+        for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(calls, 2)
+        await store.clearHistory()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "attachments").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testFilePartsAndBounds() throws {
+        let pdf = try Attachment(name: "a.pdf", data: Data("%PDF-1.6".utf8))
+        let image = try Attachment(name: "a.jpg", data: Data([255,216,255,0]))
+        XCTAssertEqual(pdf.part(responses: true)["type"] as? String, "input_file")
+        XCTAssertEqual(pdf.part(responses: false)["type"] as? String, "file")
+        XCTAssertEqual(image.part(responses: true)["type"] as? String, "input_image")
+        XCTAssertEqual(image.part(responses: false)["type"] as? String, "image_url")
+        XCTAssertThrowsError(try Attachment(name: "../a", data: Data()))
+        XCTAssertThrowsError(try Attachment(name: "a", data: Data([0])))
+        XCTAssertThrowsError(try Attachment(name: "a", data: Data(repeating: 65, count: 131073)))
     }
 
     func testStreamViaEngine() async throws {
@@ -160,18 +249,39 @@ extension ModelCatalogTests {
 
 extension ModelCatalogTests {
     @MainActor
-    func testChatContinuesAfterTabSwitchReopenAndNew() async throws {
+    func testDefaultWorkspaceOnlyContainsItsOwnFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = Workspace(engine: Engine(directory: directory))
+        let home = store.folder
+        XCTAssertTrue(home.isDefault)
+        XCTAssertEqual(home.title, "默认工作区")
+        XCTAssertEqual(try home.create("备忘.txt", content: "本机"), "created")
+        XCTAssertEqual(try home.create("备忘.txt", content: "重复"), "exists")
+        try Data("附件".utf8).write(to: directory.appending(component: "附件.txt"))
+        XCTAssertEqual(try home.entries().map(\.name), ["备忘.txt"])
+        XCTAssertThrowsError(try home.read("../附件.txt"))
+        let reopened = Workspace(engine: Engine(directory: directory))
+        XCTAssertEqual(try reopened.folder.read("备忘.txt"), "本机")
+        store.folder = LocalFolder(root: directory.appending(path: "指定目录"))
+        XCTAssertFalse(store.folder.isDefault)
+        store.resetFolder()
+        XCTAssertEqual(store.folder, home)
+    }
+
+    @MainActor
+    func testChatContinuesAfterReopenAndNew() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         var inputs = [[String]]()
         let transport: Workspace.Transport = { _, _, body, _ in
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
             let messages = try XCTUnwrap(request["messages"] as? [[String: String]])
-            inputs.append(messages.compactMap { $0["content"] })
+            inputs.append(messages.filter { $0["role"] != "system" }.compactMap { $0["content"] })
             return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"成都"}}]}"#.utf8)
         }
         let store = Workspace(engine: Engine(directory: directory), transport: transport)
-        guard store.configured.isEmpty, store.mode == .standard,
+        guard store.configured.isEmpty, store.mode == .ask,
               UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
             throw XCTSkip("已有配置")
         }
@@ -188,20 +298,26 @@ extension ModelCatalogTests {
             XCTAssertEqual(workspace.tasks.first?.status, "saved")
             XCTAssertTrue(workspace.input.isEmpty)
         }
-        store.switchTab(.chat)
+        XCTAssertTrue(store.folder.isDefault)
+        let chosen = LocalFolder(root: directory.appending(path: "指定目录"))
+        store.folder = chosen
+        store.setAccess(.full)
         try await send(store, "四川省会")
+        XCTAssertEqual(store.folder, chosen)
         let first = try XCTUnwrap(store.current)
         store.input = "草稿"
-        store.switchTab(.work)
-        store.switchTab(.chat)
         XCTAssertEqual(store.current, first)
         XCTAssertEqual(store.input, "草稿")
         store.open(nil)
         XCTAssertNil(store.current)
+        XCTAssertTrue(store.folder.isDefault)
+        XCTAssertEqual(store.mode, .ask)
         XCTAssertTrue(store.input.isEmpty)
         try await send(store, "另一话题")
         XCTAssertNotEqual(store.current, first)
         store.open(store.tasks.last)
+        XCTAssertEqual(store.folder, chosen)
+        XCTAssertEqual(store.mode, .ask)
         XCTAssertEqual(store.input, "草稿")
         try await send(store, "推荐景点")
         XCTAssertEqual(store.tasks.count, 2)
@@ -242,7 +358,7 @@ extension ModelCatalogTests {
             let choice: [String: Any] = ["finish_reason":"tool_calls", "message":["tool_calls":[call]]]
             return try JSONSerialization.data(withJSONObject: ["choices":[choice]])
         }
-        guard store.configured.isEmpty, store.mode == .standard,
+        guard store.configured.isEmpty, store.mode == .ask,
               UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else { throw XCTSkip("已有配置") }
         XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
         defer { _ = store.remove(.deepseek) }
@@ -284,7 +400,7 @@ extension ModelCatalogTests {
             XCTAssertTrue(end)
             return Data()
         }
-        guard store.configured.isEmpty, store.mode == .standard,
+        guard store.configured.isEmpty, store.mode == .ask,
               UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else { throw XCTSkip("已有配置") }
         XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
         defer { _ = store.remove(.deepseek) }
@@ -299,5 +415,74 @@ extension ModelCatalogTests {
         for _ in 0..<160 where store.playing != nil { try await Task.sleep(for: .milliseconds(12)) }
         XCTAssertNil(store.playing)
         XCTAssertEqual(store.preview, "开始" + content)
+    }
+}
+
+extension ModelCatalogTests {
+    @MainActor
+    func testDeleteAlwaysShowsOneApprovalAndRejectsReplay() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let folder = LocalFolder(root: directory.appending(path: "笔记"))
+        try FileManager.default.createDirectory(at: folder.root, withIntermediateDirectories: true)
+        XCTAssertEqual(try folder.create("草稿.txt", content: "留存"), "created")
+        var calls = 0
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, _, _ in
+            calls += 1
+            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"file","type":"function","function":{"name":"delete_file","arguments":"{\"name\":\"草稿.txt\"}"}}]}}]}"#.utf8)
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.folder = folder
+        store.setAccess(.full)
+        var previous: FilePrompt?
+        for allow in [false, true] {
+            store.input = "删除草稿.txt"
+            await store.send()
+            for _ in 0..<200 where store.prompt == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let prompt = try XCTUnwrap(store.prompt)
+            let review = try folder.review(prompt)
+            XCTAssertEqual(try folder.read(prompt.name), "留存")
+            if let previous {
+                store.resolve(previous, allow: true, review: review)
+                XCTAssertEqual(store.prompt?.id, prompt.id)
+            } else {
+                let host = UIHostingController(rootView: ApprovalPreview(store: store))
+                host.view.frame = CGRect(x: 0, y: 0, width: 402, height: 680)
+                host.view.layoutIfNeeded()
+                let image = UIGraphicsImageRenderer(size: host.view.bounds.size).image { _ in
+                    host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+                }
+                let attachment = XCTAttachment(image: image)
+                attachment.name = "approval-test"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            store.resolve(prompt, allow: allow, review: review)
+            for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(store.tasks.first?.status, "saved")
+            XCTAssertTrue(store.tasks.first?.text.contains(allow ? "已删除" : "已取消") == true)
+            previous = prompt
+        }
+        XCTAssertThrowsError(try folder.read("草稿.txt"))
+        XCTAssertEqual(calls, 2)
+        store.resetFolder()
+        XCTAssertEqual(store.mode, .ask)
+    }
+}
+
+// 用临时工作区查看输入框和操作菜单的相对位置，不接入在线模型。
+private struct ApprovalPreview: View {
+    @ObservedObject var store: Workspace
+    @FocusState var focus: Bool
+    var body: some View {
+        VStack {
+            if let job = store.active { Conversation(store: store, job: job) }
+            Spacer()
+            Composer(store: store, editing: $focus) { _ in }
+        }.background(paper)
     }
 }

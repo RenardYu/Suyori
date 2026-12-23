@@ -5,6 +5,7 @@ import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class CoreTest {
@@ -121,15 +122,14 @@ class ProtocolTest {
 
 class AccessTest {
     @Test
-    fun standardAndLegacyModesSendOnceWithoutApprovingTools() = kotlinx.coroutines.runBlocking {
+    fun allModesSendOnceWithoutApprovingChanges() = kotlinx.coroutines.runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val db = File.createTempFile("send-", ".sqlite", context.cacheDir)
         val engine = Engine(db.path)
         try {
-            for (value in listOf(null, "ASK", "SEND", "STANDARD")) {
-                val mode = AccessMode.restore(value)
-                val provider = mode.effective(Provider.OPENAI)
-                assertEquals(Provider.OPENAI, provider)
+            for (mode in AccessMode.entries) {
+                val provider = Provider.OPENAI
+                assertFalse(mode.allows(DeviceAction.Delete("a")))
                 for (kind in listOf("chat", "work")) {
                     val cmd = Submission(kind, "测试", provider, "example").command()
                     assertEquals("once", cmd.getString("grant"))
@@ -149,11 +149,15 @@ class AccessTest {
     }
 
     @Test
-    fun localModeNeverGrantsNetworkAccess() {
-        val provider = AccessMode.restore("LOCAL").effective(Provider.DEEPSEEK)
-        assertTrue(provider == null)
-        assertTrue(runCatching { Submission("work", "本机", provider, "example").command() }.isFailure)
-        assertTrue(runCatching { Submission("chat", "本机", provider, "example").command() }.isFailure)
+    fun approvalsOnlyCoverTheChosenActions() {
+        for (mode in AccessMode.entries) {
+            assertEquals(mode != AccessMode.ASK, mode.allows(DeviceAction.ListFiles))
+            assertEquals(mode == AccessMode.FULL, mode.allows(DeviceAction.ReadFile("a.txt")))
+            assertEquals(mode == AccessMode.FULL, mode.allows(DeviceAction.CreateFile("a.txt","b")))
+            assertFalse(mode.allows(DeviceAction.Move("a.txt")))
+            assertFalse(mode.allows(DeviceAction.Overwrite("a.txt","b")))
+            assertFalse(mode.allows(DeviceAction.Images(1)))
+        }
     }
 
     @Test

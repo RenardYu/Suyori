@@ -14,13 +14,8 @@ struct Settings: View {
                     VStack(spacing: 0) {
                         ForEach(Provider.allCases) { provider in
                             providerRow(provider)
-                            Divider().padding(.leading, 68)
+                            if provider != Provider.allCases.last { Divider().padding(.leading, 68) }
                         }
-                        HStack {
-                            badge("W", .indigo)
-                            description("WorkBuddy", "需要官方应用授权")
-                            Text("待接入").font(.footnote).foregroundStyle(.secondary)
-                        }.padding(16)
                     }.background(.white, in: .rect(cornerRadius: 22))
                 }.padding(20)
             }
@@ -31,7 +26,7 @@ struct Settings: View {
                 ProfileEditor(store: store, provider: provider) { dismiss() }
             }
         }
-        .presentationDetents([.height(510), .large])
+        .presentationDetents([.height(path.isEmpty ? 320 : 510), .large])
         .presentationDragIndicator(.visible)
     }
 
