@@ -9,16 +9,16 @@
 
 Suyori 直接连接你选择的模型，无需电脑常驻或自建服务器。对话记录和附件副本保存在手机上，文件操作也在本机执行。
 
-## 下载最新版 · 0.1.0 预览版 · 构建 11
+## 下载最新版 · 0.1.0 预览版 · 构建 12
 
-- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-android-debug.apk)**　Android 8.0+，调试签名
-- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
+- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-android-debug.apk)**　Android 8.0+，调试签名
+- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
 
 **[历史版本下载（含最新版）](docs/downloads.md)**
 
 ## 用 Suyori 做什么
 
-以下为构建 12 的功能预览。首次使用时点「选择模型」，填入 OpenAI 或 DeepSeek 的 API Key。
+首次使用时点「选择模型」，填入 OpenAI 或 DeepSeek 的 API Key。
 
 - **直接聊天**　问「这段话怎么写更清楚？」然后接着修改。普通问答无需授权文件夹。
 - **带着文件提问**　点「＋」→「添加文件」，选中会议记录，输入「提取每个人的待办和截止日期」，一起发送。

@@ -9,16 +9,16 @@
 
 Suyori connects directly to the model you choose. Conversations, attachment copies and file operations stay on your device. No desktop companion or self-hosted server is required.
 
-## Latest download · 0.1.0 preview · Build 11
+## Latest download · 0.1.0 preview · Build 12
 
-- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-android-debug.apk)** · Android 8.0+, debug-signed
-- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.11/suyori-0.1.0-11-ios-unsigned.ipa)** · iOS 17+, sign before installing
+- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-android-debug.apk)** · Android 8.0+, debug-signed
+- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.12/suyori-0.1.0-12-ios-unsigned.ipa)** · iOS 17+, sign before installing
 
 **[All versions, including the latest](docs/downloads.md)**
 
 ## What you can do
 
-The examples below preview build 12. Tap **选择模型** (choose model) and enter your OpenAI or DeepSeek API key to get started.
+Tap **选择模型** (choose model) and enter your OpenAI or DeepSeek API key to get started.
 
 - **Chat** · Ask a question and follow up in the same conversation. No folder access is required.
 - **Ask about a file** · Tap **+** → **添加文件** (attach files), choose meeting notes and send them with “List action items by owner and deadline.”
