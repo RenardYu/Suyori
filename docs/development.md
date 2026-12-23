@@ -50,6 +50,17 @@ rustup target add aarch64-linux-android x86_64-linux-android
 adb shell am instrument -w -e folderTest Suyori11 dev.suyori.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
+### 相册测试
+
+普通回归不会删除相册照片。交互验证请使用全新的 Android 15 测试模拟器，预先导入一张专用测试图片。第一条命令使用模拟模型发起相册查找，手动允许查找、授予照片权限、只勾选测试图并确认系统回收站操作。第二条命令复用已授权状态，验证普通权限拒绝查找、完全访问自动查找以及关闭预览不删除。
+
+```bash
+adb shell am instrument -w -e photoTest Suyori13 -e class 'dev.mobileagent.SearchTest#interactivePhotoReview' dev.suyori.test/androidx.test.runner.AndroidJUnitRunner
+adb shell am instrument -w -e photoTest Suyori13 -e class 'dev.mobileagent.SearchTest#fullAccessStillWaitsForPhotoSelection' dev.suyori.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+iOS 的相册读取用例仅在名称以 Suyori-search-QA 开头、预先授权并已导入近 31 天测试图的模拟器运行。目录删除在临时目录验证。
+
 ### Android 版本检测与发布约定
 
 Android applicationId 和 iOS Bundle ID 使用 dev.suyori。Kotlin 命名空间和 JNI 桥为 dev.mobileagent，iOS 工程名为 MobileAgent。

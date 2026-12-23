@@ -70,7 +70,7 @@ internal fun FilePanel(store: Workspace, close: () -> Unit) {
                 TextButton(close) { Text("完成") }
             }
             if (entry == null) {
-                Text(if (folder.isDefault) "文件保存在本机。也可以为这段对话选择其他文件夹。"
+                Text(if (folder.isDefault) "这里只显示 Suyori 保存的文件。查找手机文件可选择文件夹，查找相册照片可直接在对话里说。"
                     else "此文件夹仅用于这段对话，重启后恢复默认工作区。", color = quiet, fontSize = 14.sp)
                 Row {
                     FolderPicker(store)
@@ -103,6 +103,17 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
     var review by remember(prompt, folder) { mutableStateOf<FileReview?>(null) }
     var error by remember(prompt, folder) { mutableStateOf<String?>(null) }
     var destination by remember(prompt, folder) { mutableStateOf<LocalFolder?>(null) }
+    var locate by remember(prompt, folder) { mutableStateOf(action !is DeviceAction.Delete || store.mode == AccessMode.FULL) }
+    if (!locate) {
+        Text("允许查找「" + (action as DeviceAction.Delete).name + "」？", fontWeight = FontWeight.SemiBold)
+        Text("仅在「" + folder.title + "」中查找，删除前会再问你。", color = quiet)
+        Row {
+            Button({ locate = true }) { Text("允许查找") }
+            TextButton({ prompt.answer.complete(false) }) { Text("不查找") }
+            FolderPicker(store)
+        }
+        return
+    }
     LaunchedEffect(prompt, folder) {
         if (action !is DeviceAction.Existing) return@LaunchedEffect
         try {
@@ -152,7 +163,7 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
     val destructive = action is DeviceAction.Delete || action is DeviceAction.Overwrite
     val accept = when (action) {
         is DeviceAction.CreateFile -> "新建文件"
-        is DeviceAction.Delete -> "删除文件"
+        is DeviceAction.Delete -> "确认删除"
         is DeviceAction.Move -> "移到这里"
         is DeviceAction.Overwrite -> "覆盖文件"
         is DeviceAction.ReadFile -> "发送正文"

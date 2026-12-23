@@ -827,3 +827,52 @@ fn existing_chat_can_use_the_same_agent_without_a_new_thread() {
     assert_eq!(result["tasks"][0]["thread"], 1);
     assert_eq!(result["tasks"][0]["status"], "saved");
 }
+
+#[test]
+fn local_search_accepts_filters_but_never_targets_or_approval() {
+    let db = Workspace::new();
+    let inspect = |name: &str, args: Value| {
+        db.run(
+            json!({"op":"inspect","api":"responses","response":{"status":"completed","output":[
+            {"type":"function_call","name":name,"call_id":"find","arguments":args.to_string()}]}}),
+        )
+    };
+    for filter in ["", ".pdf", "笔记"] {
+        assert_eq!(
+            inspect("search_files", json!({"query":filter}))["args"]["query"],
+            filter
+        );
+    }
+    for filter in ["../file", "a/b", "file:uri", "a\n", ".."] {
+        assert!(inspect("search_files", json!({"query":filter}))["error"].is_string());
+    }
+    let today = json!({"days":1,"offset":0});
+    assert_eq!(inspect("search_photos", today.clone())["args"], today);
+    for args in [
+        json!({"days":0,"offset":1}),
+        json!({"days":32,"offset":0}),
+        json!({"days":1,"offset":-1}),
+        json!({"days":1,"offset":3651}),
+        json!({"days":1,"offset":0,"delete":true}),
+        json!({"days":1,"offset":0,"ids":[5]}),
+    ] {
+        assert!(inspect("search_photos", args)["error"].is_string());
+    }
+    for platform in ["ios", "android"] {
+        let start=db.run(json!({"op":"start","agent":true,"platform":platform,"goal":"删除今天的照片","grant":"once","model":"example"}));
+        for name in ["search_files", "search_photos"] {
+            assert!(start["request"]["tools"].to_string().contains(name));
+        }
+        let id = &start["tasks"][0]["id"];
+        let mut result = json!({"op":"search_result","id":id,"photos":true,"status":"trashed","count":0,"partial":false});
+        assert!(db.run(result.clone())["error"].is_string());
+        result["count"] = json!(3);
+        let saved = db.run(result.clone());
+        assert!(saved["tasks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("3 张照片"));
+        assert!(saved["request"].is_null());
+        assert!(db.run(result)["error"].is_string());
+    }
+}

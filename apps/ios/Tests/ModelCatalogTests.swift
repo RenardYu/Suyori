@@ -486,3 +486,92 @@ private struct ApprovalPreview: View {
         }.background(paper)
     }
 }
+
+extension ModelCatalogTests {
+    func testPhotoSearchUsesCalendarDates() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 9)))
+        let action = LocalSearch(tool: "search_photos", args: ["days": 1, "offset": 1], now: now, calendar: calendar)
+        guard case .photos(let period) = action else { return XCTFail("未解析日期") }
+        XCTAssertEqual(period.duration, 23 * 3600)
+        XCTAssertEqual(calendar.component(.day, from: period.start), 8)
+        XCTAssertNil(LocalSearch(tool: "search_photos", args: ["days": 1, "offset": 0, "delete": true]))
+        XCTAssertNil(LocalSearch(tool: "search_photos", args: ["days": 0, "offset": 0]))
+    }
+
+    @MainActor
+    func testLocalSearchApprovalAndSeparateDeletion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appending(path: "授权")
+        let nested = root.appending(path: "资料")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let folder = LocalFolder(root: root)
+        let target = nested.appending(path: "唯一目标.TXT")
+        try Data("保留".utf8).write(to: target)
+        try Data("隐藏".utf8).write(to: root.appending(path: ".隐藏.txt"))
+        try FileManager.default.createSymbolicLink(at: root.appending(path: "链接.txt"), withDestinationURL: target)
+        var calls = 0
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            calls += 1
+            XCTAssertFalse(String(decoding: try XCTUnwrap(body), as: UTF8.self).contains("唯一目标"))
+            return Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"find","type":"function","function":{"name":"search_files","arguments":"{\"query\":\".txt\"}"}}]}}]}"#.utf8)
+        }
+        guard store.configured.isEmpty, UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else {
+            throw XCTSkip("已有配置")
+        }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.folder = folder
+        for mode in [AccessMode.ask, .assisted, .full] {
+            store.setAccess(mode)
+            store.input = "帮我查找文本文件"
+            await store.send()
+            for _ in 0..<200 where store.searchPrompt == nil { try await Task.sleep(for: .milliseconds(10)) }
+            if mode != .full {
+                let request = try XCTUnwrap(store.searchPrompt)
+                XCTAssertNil(request.hits)
+                store.resolveSearch(request, allow: mode != .ask)
+                if mode == .ask {
+                    for _ in 0..<200 where store.waiting { try await Task.sleep(for: .milliseconds(10)) }
+                    XCTAssertTrue(store.tasks.first?.text.contains("已取消") == true)
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+                    continue
+                }
+                for _ in 0..<200 where store.searchPrompt == nil { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            let review = try XCTUnwrap(store.searchPrompt)
+            let hits = try XCTUnwrap(review.hits)
+            XCTAssertEqual(hits.files.map(\.name), ["唯一目标.TXT"])
+            XCTAssertEqual(try Data(contentsOf: target), Data("保留".utf8))
+            store.resolveSearch(review, allow: true, selected: [1])
+            XCTAssertEqual(store.searchPrompt?.id, review.id)
+            store.resolveSearch(review, allow: mode == .full, selected: [0])
+            store.resolveSearch(review, allow: true, selected: [0])
+            for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.tasks.first?.text.contains(mode == .full ? "已删除" : "未删除") == true)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: target.path), mode != .full)
+        }
+        XCTAssertEqual(calls, 3)
+    }
+}
+
+#if targetEnvironment(simulator)
+import Photos
+
+extension ModelCatalogTests {
+    func testGrantedSimulatorAlbumSearchIsReadOnly() async throws {
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"]?.hasPrefix("Suyori-search-QA") == true,
+              PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
+            throw XCTSkip("专用模拟器需预先授权并导入测试照片")
+        }
+        let search = try XCTUnwrap(LocalSearch(tool: "search_photos", args: ["days": 31, "offset": 0]))
+        let hits = try await search.find(in: LocalFolder(appDirectory: .temporaryDirectory), provider: .deepseek)
+        XCTAssertFalse(hits.photos.isEmpty)
+        XCTAssertFalse(hits.accepts([]))
+        XCTAssertFalse(hits.accepts([hits.count]))
+        XCTAssertTrue(hits.files.isEmpty)
+    }
+}
+#endif

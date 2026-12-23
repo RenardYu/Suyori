@@ -27,7 +27,7 @@ struct FilesView: View {
                     FolderPicker(store: store)
                     if !store.folder.isDefault { Button("恢复默认") { store.resetFolder() } }
                 } footer: {
-                    Text(store.folder.isDefault ? "文件保存在本机。也可以为这段对话选择其他文件夹。" :
+                    Text(store.folder.isDefault ? "这里只显示 Suyori 保存的文件。查找手机文件可选择文件夹，查找相册照片可直接在对话里说。" :
                          "此文件夹仅用于这段对话，重启后恢复默认工作区。")
                 }
                 if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
@@ -92,13 +92,15 @@ struct FileApproval: View {
     @State private var picking = false
     @State private var error: String?
 
+    @State private var allowedFolder: LocalFolder?
+
     private var accept: String {
         switch prompt.action {
         case .list: "发送列表"
         case .read: "发送正文"
         case .create: "新建文件"
         case .move: "移到这里"
-        case .delete: "删除文件"
+        case .delete: "确认删除"
         case .overwrite: "覆盖文件"
         }
     }
@@ -114,6 +116,18 @@ struct FileApproval: View {
     }
 
     var body: some View {
+        if prompt.action == .delete && store.mode != .full && allowedFolder != store.folder {
+            Text("允许查找「" + prompt.name + "」？").font(.headline)
+            Text("仅在「" + store.folder.title + "」中查找，删除前会再问你。").font(.footnote)
+            HStack {
+                Button("允许查找") { allowedFolder = store.folder }.buttonStyle(.borderedProminent)
+                Button("不查找") { store.resolve(prompt, allow: false) }
+                FolderPicker(store: store)
+            }.font(.subheadline)
+        } else { confirmation }
+    }
+
+    private var confirmation: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(prompt.label + "？").font(.headline)
             Text("工作区  " + store.folder.title).font(.footnote).foregroundStyle(.secondary)

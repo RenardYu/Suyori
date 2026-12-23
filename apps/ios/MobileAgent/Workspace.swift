@@ -105,7 +105,7 @@ final class Workspace: ObservableObject {
     var cloud: Bool { effective != nil }
 
     func open(_ job: Job?) {
-        guard !busy else { return }
+        guard !busy, !writing else { return }
         if current != job?.thread { mode = .ask }
         current = job?.thread
         kind = job?.kind ?? .work
@@ -167,13 +167,31 @@ final class Workspace: ObservableObject {
     var folder: LocalFolder {
         get { folders[draftKey] ?? engine.defaultFolder }
         set {
-            guard !busy, !writing, !waiting || (prompt != nil && active?.thread == current) else { return }
+            let selecting = prompt != nil || searchPrompt?.action.photos == false
+            guard !busy, !writing, !waiting || (selecting && active?.thread == current) else { return }
             if folder != newValue { mode = .ask }
             folders[draftKey] = newValue == engine.defaultFolder ? nil : newValue
+            if let search = searchPrompt, search.hits != nil, search.folder != newValue {
+                resolveSearch(search, allow: false)
+            }
         }
     }
 
     func resetFolder() { folder = engine.defaultFolder }
+    @Published private(set) var searchPrompt: SearchPrompt?
+    private var searchDecision: CheckedContinuation<Set<Int>?, Never>?
+
+    func resolveSearch(_ request: SearchPrompt, allow: Bool, selected: Set<Int> = []) {
+        guard request.id == searchPrompt?.id, active?.thread == current, !busy, waiting, !writing else { return }
+        if allow, let hits = request.hits {
+            guard hits.accepts(selected), request.action.photos || request.folder == folder else { return }
+            writing = true
+        }
+        searchPrompt = nil
+        searchDecision?.resume(returning: allow ? selected : nil)
+        searchDecision = nil
+    }
+
     @Published private(set) var prompt: FilePrompt?
     @Published private(set) var writing = false
     private struct Approval {
@@ -264,6 +282,9 @@ final class Workspace: ObservableObject {
             tasks = snapshot.tasks
             if op == "cancel" {
                 network?.cancel()
+                searchPrompt = nil
+                searchDecision?.resume(returning: nil)
+                searchDecision = nil
                 prompt = nil
                 decision?.resume(returning: nil)
                 decision = nil
@@ -347,6 +368,54 @@ extension Workspace {
         begin(id)
     }
 
+    private func search(_ action: LocalSearch, job: Job, provider: Provider) async throws -> Data {
+        func ask(_ request: SearchPrompt) async throws -> Set<Int>? {
+            try Task.checkCancellation()
+            let answer = await withCheckedContinuation { continuation in
+                searchPrompt = request
+                searchDecision = continuation
+            }
+            try Task.checkCancellation()
+            return answer
+        }
+
+        func finish(_ status: String, count: Int = 0, partial: Bool = false) async throws -> Data {
+            let label = switch status {
+            case "denied": "已取消"
+            case "viewed", "deleted": "已完成"
+            default: "未完成"
+            }
+            try await record(job.id, label + " · " + action.label)
+            let command: [String: Any] = ["v": 1, "op": "search_result", "id": job.id, "photos": action.photos,
+                                          "status": status, "count": count, "partial": partial]
+            _ = try await engine.execute(JSONSerialization.data(withJSONObject: command))
+            return Data()
+        }
+
+        while true {
+            if current != job.thread || mode != .full {
+                guard try await ask(SearchPrompt(action: action, folder: folder, hits: nil)) != nil else {
+                    return try await finish("denied")
+                }
+            }
+            // 等待授权时可能切换会话，不能借用其他会话的工作区。
+            guard current == job.thread else { return try await finish("denied") }
+            let root = folder
+            let hits: SearchHits
+            do { hits = try await action.find(in: root, provider: provider) }
+            catch is CancellationError { throw CancellationError() }
+            catch CocoaError.fileReadNoPermission { return try await finish("no_access") }
+            catch { return try await finish("unavailable") }
+            if action.photos && hits.count == 0 { return try await finish("viewed", partial: hits.partial) }
+            let review = SearchPrompt(action: action, folder: root, hits: hits)
+            let chosen = try await ask(review)
+            if !action.photos && folder != root { continue }
+            guard let chosen else { return try await finish("viewed", count: hits.count, partial: hits.partial) }
+            let status = await hits.delete(chosen, provider: provider)
+            return try await finish(status, count: status == "deleted" ? chosen.count : 0)
+        }
+    }
+
     private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String) async throws -> Data {
         let responses = api == "responses"
         let key = responses ? "input" : "messages"
@@ -374,7 +443,11 @@ extension Workspace {
             }
             guard !final, active?.id == job.id, !busy, waiting,
                   let call = step["callId"] as? String, calls.insert(call).inserted, calls.count <= 3,
-                  let tool = step["name"] as? String, let action = FileAction(rawValue: tool),
+                  let tool = step["name"] as? String, let rawArgs = step["args"] as? [String: Any] else { throw invalid }
+            if let action = LocalSearch(tool: tool, args: rawArgs) {
+                return try await search(action, job: job, provider: provider)
+            }
+            guard let action = FileAction(rawValue: tool),
                   let args = step["args"] as? [String: String],
                   let items = step["items"] as? [[String: Any]] else { throw invalid }
             let name = args["name"] ?? ""

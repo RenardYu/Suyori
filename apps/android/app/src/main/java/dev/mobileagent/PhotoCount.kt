@@ -22,8 +22,10 @@ internal object PhotoCount {
     private fun Context.granted(name: String) = checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
     fun available(context: Context) = permissions.any { context.granted(it) }
 
+    fun limited(context: Context) = !context.granted(permissions.first())
+
     private val photo = Regex("图片|照片|相片|相册|图像|张图")
-    private val count = Regex("多少|几张|数量|统计|数一数|数一下|总数|新增")
+    private val count = Regex("多少|几张|数量|统计|数一数|数一下|总数")
     private val period = Regex("今天|昨天|这周|本周|上周|一周|1周|[0-9]+天|七天|三天|一个月|本月")
     private val followUp = Regex("(那|再查|换成|看看|改成)?(最近|过去|近|这)?(${period.pattern})(的|呢|有多少张|有几张|呢[？?])?[？?。！!]?")
 
@@ -34,8 +36,8 @@ internal object PhotoCount {
         if (previous?.photoCount == true && followUp.matches(text)) return true
         // 多个时间段或带分析要求的提问交给工作模型，不能用默认七天冒充结果。
         if (period.findAll(text).count() != 1) return false
-        return photo.containsMatchIn(text) && (count.containsMatchIn(text) || Regex("看看|查看|整理|查一下").containsMatchIn(text)) &&
-            !Regex("如何|怎么|教程|代码|清单|删|移到|移动|覆盖|清理|上传|发给|分析|比较|对比|筛选|截图|视频|微信|建议|占用|空间|分类|最多|最少").containsMatchIn(text)
+        return photo.containsMatchIn(text) && count.containsMatchIn(text) &&
+            !Regex("如何|怎么|教程|代码|清单|删|移到|移动|覆盖|清理|上传|发给|分析|比较|对比|筛选|查找|找出|搜|挑|预览|重复|模糊|截图|视频|微信|建议|占用|空间|分类|最多|最少").containsMatchIn(text)
     }
 
     fun dates(goal: String, today: LocalDate): List<LocalDate> {

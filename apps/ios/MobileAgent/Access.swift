@@ -17,9 +17,9 @@ enum AccessMode: String, CaseIterable {
     }
     var detail: String {
         switch self {
-        case .ask: "每次查看或更改文件前都问我。"
+        case .ask: "查找照片、查看或更改文件前都问我。"
         case .assisted: "自动把文件名和类型发给模型，其他操作先问我。"
-        case .full: "可把文件名和文本发给模型，也可自动新建 TXT。"
+        case .full: "自动查找照片和文件，可发送工作区文本给模型并新建 TXT。"
         }
     }
 
@@ -60,7 +60,7 @@ struct AccessSheet: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(store.waiting || store.busy).accessibilityIdentifier("mode-" + mode.rawValue)
                 }
-                Text("仅限当前工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。")
+                Text("仅限已授权的相册和工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。")
                     .font(.footnote).foregroundStyle(.secondary).padding(12)
             }.padding(16)
         }.presentationDetents([.height(420), .large]).presentationDragIndicator(.visible)
@@ -68,7 +68,7 @@ struct AccessSheet: View {
                 Button("取消", role: .cancel) {}
                 Button("允许", role: .destructive) { store.setAccess(.full); dismiss() }
             } message: {
-                Text("当前工作区里的名称和文本可直接发给模型，也可新建 TXT。切换对话、工作区或重启后恢复逐次询问。")
+                Text("可自动查找已授权的照片和工作区文件，发送工作区名称和文本给模型并新建 TXT。照片只在本机预览，删除始终单独确认。")
             }
     }
 }

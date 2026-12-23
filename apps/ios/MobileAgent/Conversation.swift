@@ -76,7 +76,7 @@ private struct Turn: View {
                 if live { ProgressView().controlSize(.small) }
                 Text(job.model.isEmpty ? "历史记录" : job.model)
                 Text("·")
-                Text(job.status == "planning" && !live ? "已中断" : (live && store.prompt != nil ? "等你选择" : job.label))
+                Text(job.status == "planning" && !live ? "已中断" : (live && (store.prompt != nil || store.searchPrompt != nil) ? "等你选择" : job.label))
             }.font(.footnote).foregroundStyle(.secondary)
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 if !line.text.isEmpty { Text(line.text).lineSpacing(6).textSelection(.enabled) }

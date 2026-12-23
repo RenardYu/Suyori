@@ -14,6 +14,11 @@ import org.json.JSONObject
 // 模型只能选择固定操作，不能传入 Intent、包名、路径或任意查询条件。
 internal sealed class DeviceAction(val label: String) {
     data class Images(val days: Int) : DeviceAction("统计最近 ${days} 天的每日新增图片数")
+    sealed class Search(label: String) : DeviceAction(label)
+    data class FindFiles(val query: String) : Search(if (query.isEmpty()) "查找文件" else "查找名称包含「$query」的文件")
+    data class FindPhotos(val days: Int, val offset: Int) : Search("查找相册中的照片") {
+        init { require(days in 1..31 && offset in 0..3650) }
+    }
     sealed class Files(label: String) : DeviceAction(label)
     data object ListFiles : Files("查看文件夹中的文件")
     data class ReadFile(val name: String) : Files("读取「${name}」")
@@ -38,6 +43,7 @@ internal sealed class DeviceAction(val label: String) {
                 destination: LocalFolder? = null): JSONObject {
         val result = JSONObject()
         return when (this) {
+            is Search -> error("查找与删除必须分开授权")
             ListFiles -> checkNotNull(folder).list(context.contentResolver)
             is ReadFile -> result.put("text", checkNotNull(folder).read(context.contentResolver, name))
             is CreateFile -> result.put("status", checkNotNull(folder).create(context.contentResolver, this))
@@ -67,11 +73,14 @@ internal sealed class DeviceAction(val label: String) {
     companion object {
         fun parse(name: String, args: JSONObject): DeviceAction {
             require(args.length() == when (name) {
+                "search_photos" -> 2
                 "list_files" -> 0
                 "create_text_file", "overwrite_text_file" -> 2
                 else -> 1
             })
             return when (name) {
+                "search_photos" -> FindPhotos(args.get("days") as Int, args.get("offset") as Int)
+                "search_files" -> FindFiles(args.get("query") as String)
                 "list_files" -> ListFiles
                 "read_text_file" -> ReadFile(args.get("name") as String)
                 "create_text_file" -> CreateFile(args.get("name") as String, args.get("content") as String)
@@ -91,7 +100,22 @@ internal sealed class DeviceAction(val label: String) {
     }
 }
 
-internal class ToolPrompt(val action: DeviceAction, val provider: Provider) {
+internal class ToolPrompt(val action: DeviceAction, val provider: Provider,
+                          val hits: SearchHits? = null, val system: android.content.IntentSender? = null,
+                          val period: PhotoPeriod? = null, val automatic: Boolean = false) {
+    var permissionDenied = false
+    var selected: Set<Int> = emptySet()
+        private set
+    var launched = false
+
+    fun choose(indices: Set<Int>) {
+        val results = hits ?: return
+        if (answer.isCompleted || indices.isEmpty() || indices.any { it !in 0 until results.size }) return
+        if (results is SearchHits.Files && indices.size != 1) return
+        selected = indices.toSet()
+        answer.complete(true)
+    }
+
     val answer = CompletableDeferred<Boolean>()
     var review: FileReview? = null
         private set
@@ -138,7 +162,7 @@ internal suspend fun runAgent(
         val action = DeviceAction.parse(step.getString("name"), step.getJSONObject("args"))
         require(actions.add(action))
         val receipt = perform(action)
-        if (action is DeviceAction.Write) return JSONObject()
+        if (action is DeviceAction.Write || action is DeviceAction.Search) return JSONObject()
         val output = receipt.toString()
         input.put(if (responses) JSONObject().put("type", "function_call_output").put("call_id", id).put("output", output)
             else JSONObject().put("role", "tool").put("tool_call_id", id).put("content", output))

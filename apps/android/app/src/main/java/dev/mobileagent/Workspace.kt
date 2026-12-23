@@ -16,11 +16,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 enum class AccessMode(val label: String, val detail: String) {
-    ASK("请求批准", "每次查看或更改文件前都问我。"),
+    ASK("请求批准", "查找照片、查看或更改文件前都问我。"),
     ASSISTED("帮我批准", "自动把文件名和类型发给模型，其他操作先问我。"),
-    FULL("完全访问权限", "可把文件名和文本发给模型，也可自动新建 TXT。");
+    FULL("完全访问权限", "自动查找照片和文件，可发送工作区文本给模型并新建 TXT。");
 
     internal fun allows(action: DeviceAction) = when (action) {
+        is DeviceAction.Search -> this == FULL
         DeviceAction.ListFiles -> this != ASK
         is DeviceAction.ReadFile, is DeviceAction.CreateFile -> this == FULL
         else -> false
@@ -42,7 +43,10 @@ internal class Submission(val kind: String, val goal: String, val provider: Prov
     }
 }
 
-class Workspace(app: Application) : AndroidViewModel(app) {
+class Workspace @JvmOverloads constructor(
+    app: Application,
+    private val transport: suspend (URL, String, JSONObject?, (suspend (Int, String) -> Boolean)?) -> JSONObject = ::requestJson
+) : AndroidViewModel(app) {
     private val engine = Engine(File(app.noBackupFilesDir, "agent.sqlite").absolutePath)
     private var operation: Job? = null
     private var network: Job? = null
@@ -86,7 +90,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(job: Record?) {
-        if (busy) return
+        if (busy || writing) return
         if (current != job?.thread) mode = AccessMode.ASK
         kind = job?.kind ?: "work"
         current = job?.thread
@@ -167,12 +171,15 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     internal val folder get() = folders[draftKey] ?: defaultFolder
 
     fun pickFolder(uri: android.net.Uri) {
-        if (writing || busy || (waiting && (tool?.action !is DeviceAction.Files || active?.thread != current))) return
+        val request = tool
+        if (writing || busy || (waiting && ((request?.action !is DeviceAction.Files &&
+                request?.action !is DeviceAction.FindFiles) || active?.thread != current))) return
         val selected = try { LocalFolder.selected(uri) } catch (_: Exception) {
             error = "无法访问这个文件夹，请重新选择"
             return
         }
         selectFolder(selected)
+        if (request?.hits is SearchHits.Files && request.hits.root != selected) request.answer.complete(false)
     }
 
     private fun selectFolder(selected: LocalFolder?) {
@@ -320,7 +327,74 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     internal var tool by mutableStateOf<ToolPrompt?>(null)
         private set
 
+    // 搜索、勾选和系统回调分属不同提示。每个提示只接收一次当前会话的答复。
+    private suspend fun search(id: Long, provider: Provider, action: DeviceAction.Search): JSONObject {
+        val app = getApplication<Application>()
+        val photos = action is DeviceAction.FindPhotos
+        val period = (action as? DeviceAction.FindPhotos)?.let { PhotoPeriod.of(it) }
+        fun result(status: String, count: Int = 0, partial: Boolean = false) =
+            JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", photos)
+                .put("status", status).put("count", count).put("partial", partial)
+        var root = defaultFolder
+        suspend fun ask(request: ToolPrompt) = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            tool = request
+            try {
+                val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                if (accepted && request.hits == null && request.system == null) root = folder
+                if (accepted && request.selected.isNotEmpty()) writing = true
+                accepted
+            } finally {
+                if (tool === request) tool = null
+            }
+        }
+        while (true) {
+            val automatic = withContext(Dispatchers.Main) {
+                check(active?.id == id && waiting && !busy)
+                // 在同一个主线程回合固定权限和目录，切换会话不能替换操作目标。
+                root = folder
+                active?.thread == current && mode.allows(action)
+            }
+            if (!automatic || (photos && !PhotoCount.available(app))) {
+                val permission = ToolPrompt(action, provider, period = period, automatic = automatic)
+                if (!ask(permission)) return result(if (permission.permissionDenied) "no_access" else "denied")
+            }
+            val hits = try {
+                when (action) {
+                    is DeviceAction.FindFiles -> root.findFiles(app.contentResolver, action.query)
+                    is DeviceAction.FindPhotos -> PhotoLibrary.find(app, checkNotNull(period))
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: SecurityException) { return result("no_access") }
+            catch (_: Exception) { return result("unavailable") }
+            if (photos && hits.size == 0) return result("viewed", 0, hits.partial)
+            val review = ToolPrompt(action, provider, hits)
+            val accepted = ask(review)
+            if (hits is SearchHits.Files && !accepted && withContext(Dispatchers.Main) { active?.thread == current && folder != root }) continue
+            if (!accepted || review.selected.isEmpty()) return result("viewed", hits.size, hits.partial)
+            return when (hits) {
+                is SearchHits.Files -> {
+                    val file = hits.items[review.selected.single()]
+                    if (!file.canDelete) return result("changed")
+                    val status = try {
+                        file.source.change(app.contentResolver, DeviceAction.Delete(file.entry.name), file, null)
+                    } catch (_: Exception) { "unverified" }
+                    result(status, if (status == "deleted") 1 else 0)
+                }
+                is SearchHits.Photos -> {
+                    val chosen = review.selected.map { hits.items[it] }
+                    val sender = try { PhotoLibrary.trash(app, hits, chosen) } catch (_: Exception) { null }
+                        ?: return result("changed")
+                    if (!ask(ToolPrompt(action, provider, system = sender))) return result("denied")
+                    val verified = runCatching { PhotoLibrary.verify(app, hits, chosen) }.getOrDefault(false)
+                    if (verified) result("trashed", chosen.size) else result("unverified")
+                }
+            }
+        }
+    }
+
     private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
+        if (action is DeviceAction.Search) return search(id, provider, action)
         val prompt = ToolPrompt(action, provider)
         var selectedFolder: LocalFolder? = null
         val allowed = withContext(Dispatchers.Main) {
@@ -376,7 +450,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                     if (request.has("tools")) {
                         runAgent(api, request, { body ->
                             val stream = WorkStream(api)
-                            val result = requestJson(url, token, body) { seq, frame ->
+                            val result = transport(url, token, body) { seq, frame ->
                                 stream.receive(seq, frame) { text ->
                                     withContext(Dispatchers.Main) { if (active?.id == id) playback.update(text) }
                                 }
@@ -386,7 +460,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                             val receipt = perform(id, provider, action)
                             val status = when (receipt.optString("error", receipt.optString("status"))) {
                                 "denied", "permission_denied" -> "已拒绝"
-                                "unavailable", "unverified", "restored", "unsupported" -> "未完成"
+                                "unavailable", "no_access", "unverified", "restored", "unsupported" -> "未完成"
                                 "exists", "changed" -> "已跳过"
                                 else -> "已完成"
                             }
@@ -397,7 +471,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                                 activity = activity + line
                                 playback.start(id)
                             }
-                            if (action is DeviceAction.Write) {
+                            if (action is DeviceAction.Write || action is DeviceAction.Search) {
                                 check(engine.execute(receipt).error == null)
                                 finished = true
                             }

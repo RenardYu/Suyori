@@ -20,10 +20,12 @@ struct Composer: View {
             Button("查看选项") { asking = true }.font(.subheadline)
         }
         if let job = store.active, job.thread == store.current,
-           store.prompt != nil || (!store.waiting && !store.busy) {
+           store.prompt != nil || store.searchPrompt != nil || (!store.waiting && !store.busy) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let prompt = store.prompt {
+                    if let search = store.searchPrompt {
+                        SearchMenu(store: store, request: search).id(search.id)
+                    } else if let prompt = store.prompt {
                         FileApproval(store: store, prompt: prompt).id(prompt.id)
                     } else if job.status == "review" {
                         Text("要把这份清单保存在本机吗？")

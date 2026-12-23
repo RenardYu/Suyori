@@ -130,7 +130,7 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
             var confirmFull by remember { mutableStateOf(false) }
             if (confirmFull) AlertDialog(onDismissRequest = { confirmFull = false },
                 title = { Text("允许自动读写？") },
-                text = { Text("当前工作区里的名称和文本可直接发给模型，也可新建 TXT。切换对话、工作区或重启后恢复逐次询问。") },
+                text = { Text("可自动查找已授权的照片和工作区文件，发送工作区名称和文本给模型并新建 TXT。照片只在本机预览，删除始终单独确认。") },
                 confirmButton = { TextButton({ store.setAccess(AccessMode.FULL); confirmFull = false; close() }) {
                     Text("允许", color = amber)
                 } },
@@ -151,7 +151,7 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
                     if (selected) Text("✓", color = if (mode == AccessMode.FULL) amber else accent)
                 }
             }
-            Text("仅限当前工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。",
+            Text("仅限已授权的相册和工作区。删除、移动和覆盖始终要你确认。切换对话、工作区或重启后恢复逐次询问。",
                 Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
         }
     }

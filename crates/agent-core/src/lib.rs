@@ -22,6 +22,13 @@ enum Command {
         text: String,
         label: String,
     },
+    SearchResult {
+        id: i64,
+        photos: bool,
+        status: agent::SearchStatus,
+        count: usize,
+        partial: bool,
+    },
     FileResult {
         id: i64,
         name: String,
@@ -82,6 +89,13 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
             tx.commit()?;
             return Ok(json!({"v":1,"recorded":true}));
         }
+        Command::SearchResult {
+            id,
+            photos,
+            status,
+            count,
+            partial,
+        } => agent::finish_search(&tx, id, photos, status, count, partial)?,
         Command::FileResult { id, name, status } => agent::finish_file(&tx, id, &name, status)?,
         Command::History { thread, before } => {
             let tasks = conversations::earlier(&tx, thread, before)?;

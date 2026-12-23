@@ -16,6 +16,19 @@ struct TextFile {
     content: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSearch {
+    query: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhotoSearch {
+    days: u8,
+    offset: u16,
+}
+
 // 文件操作只接受选定目录下的一个可见名称，不能提供路径、URI 或隐藏扩展名。
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -90,6 +103,25 @@ pub fn inspect(api: &str, response: &Value) -> Option<Value> {
     let name = call["name"].as_str()?;
     let raw = call["arguments"].as_str()?;
     let args = match name {
+        "search_photos" => {
+            let range: PhotoSearch = serde_json::from_str(raw).ok()?;
+            if !(1..=31).contains(&range.days) || range.offset > 3650 {
+                return None;
+            }
+            json!({"days":range.days,"offset":range.offset})
+        }
+        "search_files" => {
+            let search: FileSearch = serde_json::from_str(raw).ok()?;
+            // 允许以扩展名搜索，但不能提交路径或控制字符。
+            if !search.query.is_empty()
+                && (search.query.len() > 255
+                    || search.query.starts_with("..")
+                    || !valid_name(search.query.strip_prefix('.').unwrap_or(&search.query)))
+            {
+                return None;
+            }
+            json!({"query":search.query})
+        }
         "list_files" if serde_json::from_str::<Value>(raw).ok()? == json!({}) => json!({}),
         "read_text_file" | "move_file" | "delete_file" => {
             let file: FileName = serde_json::from_str(raw).ok()?;
@@ -157,4 +189,53 @@ pub fn finish_file(
         }
     };
     tx.execute("UPDATE tasks SET status='saved', artifact=?, preview=NULL WHERE id=? AND status='planning' AND agent=1",params![text,id])
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStatus {
+    Denied,
+    NoAccess,
+    Unavailable,
+    Viewed,
+    Changed,
+    Trashed,
+    Deleted,
+    Unverified,
+}
+
+// 仅记录本机核验过的汇总，图像、标识符和文件列表不进入对话。
+pub fn finish_search(
+    tx: &Transaction<'_>,
+    id: i64,
+    photos: bool,
+    status: SearchStatus,
+    count: usize,
+    partial: bool,
+) -> rusqlite::Result<usize> {
+    use SearchStatus::*;
+    if count > 100 {
+        return Ok(0);
+    }
+    let scope = if photos { "相册" } else { "文件夹" };
+    let unit = if photos { "张照片" } else { "个文件" };
+    let text = match status {
+        Viewed => {
+            let more = if partial {
+                "仅显示部分结果，请检查授权范围或缩小查找范围。"
+            } else {
+                ""
+            };
+            format!("在可访问的{scope}中找到 {count} {unit}。{more}未删除任何内容。")
+        }
+        Trashed if photos && count > 0 => format!("已将选中的 {count} 张照片移到系统回收站。"),
+        Deleted if count > 0 && (photos || count == 1) => format!("已删除选中的 {count} {unit}。"),
+        Denied if count == 0 => "已取消，未删除任何内容。".into(),
+        NoAccess if count == 0 => format!("无法访问{scope}，请检查系统授权后再试。"),
+        Unavailable if count == 0 => format!("无法读取{scope}，请检查授权和所选范围。"),
+        Changed if count == 0 => "所选内容已变化或无法访问，未删除。请重新查找。".into(),
+        Unverified if count == 0 => format!("无法确认删除结果，请先检查{scope}，避免重复操作。"),
+        _ => return Ok(0),
+    };
+    tx.execute("UPDATE tasks SET status='saved', artifact=?, preview=NULL WHERE id=? AND status='planning' AND agent=1", params![text,id])
 }

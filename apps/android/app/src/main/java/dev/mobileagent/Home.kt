@@ -190,7 +190,8 @@ private fun ApprovalMenu(store: Workspace) {
                         if (draft) Button({ store.approve(job.id) }) { Text("保留清单") }
                         TextButton({ store.cancel(job.id) }) { Text(if (draft) "放弃保存" else "结束这次回复") }
                     }
-                } else if (prompt.action is DeviceAction.Files) FilePrompt(store, prompt, prompt.action)
+                } else if (prompt.action is DeviceAction.Search) SearchMenu(store, prompt, prompt.action)
+                else if (prompt.action is DeviceAction.Files) FilePrompt(store, prompt, prompt.action)
                 else {
                     val context = LocalContext.current
                     val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
