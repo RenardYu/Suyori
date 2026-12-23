@@ -170,3 +170,140 @@ pub fn receive(tx: &Transaction<'_>, id: i64, seq: u32, frame: &str) -> rusqlite
     }
     Ok(json!({"v":1,"finished":true}))
 }
+
+// 工作模式的每次推理使用独立的内存缓冲。未经校验的工具参数不写入数据库或界面。
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AgentStream {
+    seq: u32,
+    text: String,
+    name: String,
+    id: String,
+    args: String,
+    finish: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    api: String,
+    seq: u32,
+    state: Option<AgentStream>,
+    frame: String,
+}
+
+impl Frame {
+    pub fn decode(self) -> Option<Value> {
+        let mut state = self.state.unwrap_or_default();
+        if state.seq.checked_add(1)? != self.seq
+            || !matches!(self.api.as_str(), "chat" | "responses")
+        {
+            return None;
+        }
+        state.seq = self.seq;
+        let data = self
+            .frame
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.trim().is_empty() {
+            return Some(json!({"state":state}));
+        }
+        if data.trim() == "[DONE]" {
+            if self.api != "chat" {
+                return None;
+            }
+            let message = match state.finish.as_str() {
+                "stop" if state.name.is_empty() && state.args.is_empty() && state.id.is_empty() => {
+                    json!({"content":state.text})
+                }
+                "tool_calls" if !state.name.is_empty() && !state.id.is_empty() => {
+                    json!({"content":state.text,"tool_calls":[{
+                        "type":"function","id":state.id,"function":{"name":state.name,"arguments":state.args}
+                    }]})
+                }
+                _ => return None,
+            };
+            return Some(
+                json!({"response":{"choices":[{"finish_reason":state.finish,"message":message}]}}),
+            );
+        }
+        let event: Value = serde_json::from_str(&data).ok()?;
+        if !event["error"].is_null() {
+            return None;
+        }
+        let delta = if self.api == "responses" {
+            match event["type"].as_str()? {
+                "response.completed" => return Some(json!({"response":event.get("response")?})),
+                "error" | "response.failed" | "response.incomplete" | "response.refusal.delta" => {
+                    return None
+                }
+                "response.output_text.delta" => event["delta"].as_str()?,
+                _ => "",
+            }
+        } else {
+            let choices = event["choices"].as_array()?;
+            if choices.is_empty() {
+                return Some(json!({"state":state}));
+            }
+            let [choice] = choices.as_slice() else {
+                return None;
+            };
+            let delta = &choice["delta"];
+            if !state.finish.is_empty()
+                || !delta["refusal"].is_null()
+                || !delta["function_call"].is_null()
+            {
+                return None;
+            }
+            if !delta["tool_calls"].is_null() {
+                let calls = delta["tool_calls"].as_array()?;
+                if calls.len() > 1 {
+                    return None;
+                }
+                if let Some(call) = calls.first() {
+                    if call["index"] != 0 || (!call["type"].is_null() && call["type"] != "function")
+                    {
+                        return None;
+                    }
+                    if !call["id"].is_null() {
+                        let id = call["id"].as_str()?;
+                        if !state.id.is_empty() && id != state.id {
+                            return None;
+                        }
+                        state.id = id.into();
+                    }
+                    for (key, output) in [("name", &mut state.name), ("arguments", &mut state.args)]
+                    {
+                        let part = &call["function"][key];
+                        if !part.is_null() {
+                            output.push_str(part.as_str()?);
+                        }
+                    }
+                }
+            }
+            if !choice["finish_reason"].is_null() {
+                state.finish = choice["finish_reason"].as_str()?.into();
+            }
+            if delta["content"].is_null() {
+                ""
+            } else {
+                delta["content"].as_str()?
+            }
+        };
+        // Responses 在终帧提供完整输出，增量只用于展示。
+        if self.api == "chat" {
+            state.text.push_str(delta);
+        }
+        if state.text.len() > 65536
+            || state.name.len() > 64
+            || state.id.len() > 256
+            || state.args.len() > 200000
+        {
+            return None;
+        }
+        Some(json!({"state":state,"delta":delta}))
+    }
+}

@@ -46,7 +46,7 @@ struct Sidebar: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !searching {
-                        entry(.models, "slider.horizontal.3", "模型配置", store.effective?.label ?? "离线整理")
+                        entry(.models, "slider.horizontal.3", "模型配置", store.effective?.label ?? "选择模型")
                         entry(.access, "checkmark.shield", "权限管理", store.mode.label)
                         Divider().padding(.vertical, 18)
                     }

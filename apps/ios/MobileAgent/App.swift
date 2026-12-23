@@ -14,7 +14,7 @@ struct MobileAgentApp: App {
 }
 
 enum Panel: String, Identifiable {
-    case models, access
+    case models, access, files
     var id: String { rawValue }
 }
 
@@ -48,7 +48,7 @@ private struct Home: View {
                     if let job = store.tasks.first(where: { $0.thread == store.current }) {
                         Conversation(store: store, job: job).id(job.thread)
                     } else if store.kind == .chat && !store.cloud {
-                        Button(store.mode == .local ? "仅本机模式 · 调整权限" : "选择模型，开始聊天") { show(.models) }
+                        Button(store.mode == .local ? "仅本机模式 · 调整权限" : "选择模型") { show(.models) }
                     } else { Color.clear }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle()).simultaneousGesture(TapGesture().onEnded { editing = false })
@@ -80,6 +80,7 @@ private struct Home: View {
             switch item {
             case .models: Settings(store: store)
             case .access: AccessSheet(store: store)
+            case .files: FilesView(store: store)
             }
         }
         .alert("提示", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {

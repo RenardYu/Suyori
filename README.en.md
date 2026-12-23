@@ -5,15 +5,15 @@
 
 [简体中文](README.md) · **English**　|　[Install on a phone](#install-on-a-phone) · [Quick start](#quick-start) · [Developer resources](#developer-resources)
 
-Suyori is a personal assistant for your phone. Ask follow-up questions in the same thread, check device data on Android, and edit or save checklists. You can organize an existing list offline without an API key. The native iOS and Android apps share a Rust core that runs on the phone. No desktop service is required.
+Suyori is a personal assistant for your phone. Ask follow-up questions in the same thread, check device data on Android, and work with a folder you choose through the system file picker. The native iOS and Android apps share a Rust core that runs on the phone. No desktop service is required.
 
-**0.1.0 · Build 10 · Developer preview**　iOS 17+ · Android 8.0+ · [Apache-2.0](LICENSE)
+**0.1.0 · Source build 11 · Downloads below are for build 10**　iOS 17+ · Android 8.0+ · [Apache-2.0](LICENSE)
 
 <p>
-  <img src="docs/screenshots/ios.png" alt="Work tab on iPhone" width="23%">
-  <img src="docs/screenshots/ios-drawer.png" alt="Recent conversations on iPhone" width="23%">
-  <img src="docs/screenshots/ios-access.png" alt="Permissions on iPhone" width="23%">
-  <img src="docs/screenshots/android-photos.png" alt="Photo counts and a follow-up field on the Android emulator" width="23%">
+  <img src="docs/screenshots/ios-work.png" alt="iPhone work tab" width="23%">
+  <img src="docs/screenshots/android-folder.png" alt="Android selected folder" width="23%">
+  <img src="docs/screenshots/android-preview.png" alt="Android text preview" width="23%">
+  <img src="docs/screenshots/android-choices.png" alt="Android simulated question" width="23%">
 </p>
 
 ## Install on a phone
@@ -42,13 +42,11 @@ The release includes an **[unsigned device IPA](https://github.com/RenardYu/Suyo
 
 The current interface is in Chinese. The labels below match the controls in the app.
 
-### Make an offline checklist
+### Work with local files
 
-1. In **Work** (工作), tap **+** and choose **Weekend trip** (周末出行), or type `Before leaving: book tickets, check the weather, pack a charger`.
-2. Tap the up arrow and review the draft. Choose **Confirm save** (确认保存) or **Cancel task** (取消任务). You can close the app and resume the review later.
-3. Open a saved checklist from the top-left menu. Choose **Share** (分享) or **Edit from checklist** (基于清单继续修改). Editing creates a new draft and keeps the original.
+Tap **+** and choose a folder through the system picker. You can browse subfolders and preview small UTF-8 text files locally. Disconnect to clear the selection. Restarting the app also clears it. A cloud file provider may use its own network connection.
 
-Offline mode splits existing items at commas, semicolons, Chinese list separators, or line breaks. For suggestions, configure a cloud model and try “Plan what I need for a two-day camping trip.”
+In **Work**, ask for the files in the current folder, request a summary of a text file, or ask to create a new TXT file. Each action requires separate approval. Listing sends up to 100 visible names and types to the chosen model. Text reads and writes are limited to 32 KiB. Check the name and full contents before creating a file. The app verifies the new file by reading it back. Overwrites and deletes are unavailable.
 
 ### Configure a model
 
@@ -60,7 +58,7 @@ Tap the model name in the composer or **Model settings** (模型配置) in the s
 | DeepSeek | [DeepSeek API key](https://platform.deepseek.com/api_keys) | [deepseek-flash](https://api-docs.deepseek.com/) |
 | WorkBuddy | Reserved for [third-party app and OAuth integration](https://open.workbuddy.cn/docs/openapi). The app does not collect WorkBuddy credentials. | Unavailable |
 
-Fetching the catalog does not send a task. Listed models may lack the tools required for checklists, and your account may need additional quota. Cancelling an edit or failing to load the catalog leaves your configuration intact. Model requests may incur API charges.
+Fetching the catalog does not send a task. Listed models may lack tool calls, and your account may need additional quota. Cancelling an edit or failing to load the catalog leaves your configuration intact. Model requests may incur API charges.
 
 ### Updates
 
@@ -70,9 +68,9 @@ For subsequent Suyori updates, open the new APK and choose Update. If the signat
 
 ### Work conversations
 
-Work now keeps follow-ups in the same thread. Send revisions while reviewing a checklist to replace the pending draft. Older tasks stay separate.
+Work streams answers, including checklists, in the current thread. When the agent needs a decision, tap an option or enter your own answer. Closing the menu sends nothing. Older drafts remain accessible.
 
-On Android, try `统计最近一周的图片数量` and then `那昨天呢？`. The app counts visible MediaStore images by date added, including today in the last seven calendar days. Simple counts run locally. Other work requests can produce a direct answer, a checklist or a device tool proposal. Only after your approval can the app send daily counts, battery level or free space to the selected model, or request a system settings screen. You make any settings changes. Android Work uses up to four non-streaming model calls per turn, which may incur separate charges. Chat still streams. iOS Work supports checklist revisions without device tools.
+On Android, try `统计最近一周的图片数量` and then `那昨天呢？`. The app counts visible MediaStore images by date added, including today in the last seven calendar days. Simple counts run locally. Other work requests can produce a direct answer, a question or a device tool proposal. Only after your approval can the app send daily counts, battery level or free space to the selected model, or request a system settings screen. You make any settings changes. Work uses up to four streaming model calls per turn on both platforms. Each call may incur charges.
 
 ### Continue a conversation or start a new one
 
@@ -81,14 +79,14 @@ On Android, try `统计最近一周的图片数量` and then `那昨天呢？`. 
 - You can switch models within the same provider. Start a new conversation to change providers. Older single-turn chats remain separate and require the original model for the first follow-up.
 - Only one request or draft review can be active at a time. After an interruption, you can read the local preview. The app cannot resume a server stream and never retries automatically.
 
-More screenshots show [iOS checklist review](docs/screenshots/ios-review.png), [Android checklist review](docs/screenshots/android.png), [iOS model settings](docs/screenshots/ios-models.png), and [Android model settings](docs/screenshots/android-models.png).
+More screenshots show [iOS model settings](docs/screenshots/ios-models.png), and [Android model settings](docs/screenshots/android-models.png).
 
 ## Permissions and data
 
 | Control | Behavior |
 | --- | --- |
-| Standard (标准权限) | Tapping Send authorizes one request. Saving a checklist requires a separate confirmation. |
-| Local only (仅本机) | Pauses online chat, cloud planning, and model queries. Offline lists still work. |
+| Standard (标准权限) | Tapping Send authorizes one turn. File actions require separate approval. |
+| Local only (仅本机) | Pauses model requests. You can still browse the selected folder. |
 | System sharing (系统分享) | You choose the destination. Turning off the shortcut hides the in-app share buttons. |
 | Recent history (最近记录) | The sidebar lists the latest 30 conversations or work tasks. Search covers titles and the latest exchange. Clearing history deletes all finished records and keeps the configuration. |
 
@@ -111,17 +109,17 @@ Run these commands at the repository root. Rust, the JDK, Gradle, the Android SD
 
 ## Local verification
 
-| Platform | Build 10 coverage |
+| Platform | Build 11 coverage |
 | --- | --- |
-| Rust | Formatting, Clippy, 22 integration tests, and 5 migration tests passed in Docker. |
-| iOS | 11 unit tests and 3 UI tests passed with Xcode 27.3 and an iOS 27.2 simulator. |
-| Android | Docker built the APK, AAB, and test APK and ran Lint. All 17 instrumentation tests passed on an API 35 emulator. |
+| Rust | Formatting, Clippy, 26 integration tests, and 5 migration tests passed in Docker. |
+| iOS | 13 unit tests and 3 UI tests passed with Xcode 27.3 and an iOS 27.2 simulator. |
+| Android | Docker built the APK, AAB, and test APK and ran Lint. All 20 instrumentation tests passed on an API 35 emulator. |
 
-The Android emulator verified separate installation, draft retention on reinstall, automatic and manual checks against GitHub, rejection of legacy packages, and the release link. Newer versions and model tool calls were simulated. Physical-device testing, live model tool calls and production signing remain pending.
+The Android emulator retained history when upgrading from build 10. A test folder granted through the system picker was listed, read and used to verify new TXT creation and duplicate-name protection. The sample question and streaming tests use simulated model responses. The iOS simulator covered the folder entry point, denial, follow-up and playback. Actual iOS external folder operations, physical devices, live model calls and production signing remain unverified.
 
 ## Developer resources
 
 - [Architecture and roadmap](docs/architecture.md) · [Runtime protocol](docs/contracts.md) · [Native development](docs/development.md) (Chinese)
 - [Rust core](crates/agent-core/src) · [iOS](apps/ios/MobileAgent) · [Android](apps/android/app/src/main/java/dev/mobileagent) · [Regression tests](crates/agent-core/tests/flow.rs)
 
-The app supports checklists and the Android tools above. Planned work includes importing shared text, reviewing changes, approving calendar entries individually, and verifying saved events. General cross-app control, autonomous background actions, on-device language models, Skills, and MCP are not available yet.
+The app supports file tools on both platforms and the Android tools above. Planned work includes importing shared text, reviewing changes, approving calendar entries individually, and verifying saved events. General cross-app control, autonomous background actions, on-device language models, Skills, and MCP are not available yet.

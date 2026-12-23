@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		01A896CCC59F67DF5AFA4408 /* Transport.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBFE7357534527711B303D96 /* Transport.swift */; };
+		12F2E28542652618331D3240 /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92A33840F9D459B7A5CCEBDA /* FilesView.swift */; };
+		1C584B49ADFB8143C4E427DF /* LocalFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 460708233C0984F55C579E07 /* LocalFolder.swift */; };
 		1EDEB7E55333D0726472764A /* Access.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E2F54BFA84F16033FCC8B4 /* Access.swift */; };
 		4F0760664BF4872DDF89B0F0 /* ModelCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A56B54593FA28AB005FE6D83 /* ModelCatalogTests.swift */; };
 		5F9543FC34C1E62B4D98898E /* ModelCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13C72E2F6BE45938D31070C /* ModelCatalog.swift */; };
@@ -44,11 +46,13 @@
 		29AA11FCE342E3CC010D237F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2A6FC8860177F540C34D0FD8 /* Workspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace.swift; sourceTree = "<group>"; };
 		3579DB951A76566D4B55C099 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		460708233C0984F55C579E07 /* LocalFolder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFolder.swift; sourceTree = "<group>"; };
 		732B02B4BF23E8A610F430FB /* Conversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Conversation.swift; sourceTree = "<group>"; };
 		7BC77AF99C47173E21814805 /* MobileAgent.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MobileAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7EA30D5CB3FB7CDA2EDE4F10 /* Composer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Composer.swift; sourceTree = "<group>"; };
 		85FB04C7846CC138AB410E62 /* Profiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Profiles.swift; sourceTree = "<group>"; };
 		8D417CA53A6987E78274F32B /* MobileAgentUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MobileAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		92A33840F9D459B7A5CCEBDA /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
 		A383B6AD530C375EEBA3B103 /* Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sidebar.swift; sourceTree = "<group>"; };
 		A56B54593FA28AB005FE6D83 /* ModelCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelCatalogTests.swift; sourceTree = "<group>"; };
 		A8DC2345EC6665FF3B53268E /* Flow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Flow.swift; sourceTree = "<group>"; };
@@ -72,6 +76,8 @@
 				7EA30D5CB3FB7CDA2EDE4F10 /* Composer.swift */,
 				732B02B4BF23E8A610F430FB /* Conversation.swift */,
 				EFEBA57D8488F5510F97895F /* Engine.swift */,
+				92A33840F9D459B7A5CCEBDA /* FilesView.swift */,
+				460708233C0984F55C579E07 /* LocalFolder.swift */,
 				F13C72E2F6BE45938D31070C /* ModelCatalog.swift */,
 				85FB04C7846CC138AB410E62 /* Profiles.swift */,
 				B28531863F21DF8FC7CD6184 /* Settings.swift */,
@@ -254,6 +260,8 @@
 				E67604AECD028E3E2C5F268E /* Composer.swift in Sources */,
 				8B745545F05D8A35A0A23E47 /* Conversation.swift in Sources */,
 				FED31B5D9F06C304F4A314C9 /* Engine.swift in Sources */,
+				12F2E28542652618331D3240 /* FilesView.swift in Sources */,
+				1C584B49ADFB8143C4E427DF /* LocalFolder.swift in Sources */,
 				5F9543FC34C1E62B4D98898E /* ModelCatalog.swift in Sources */,
 				C30444A253412779AC3B2D09 /* Profiles.swift in Sources */,
 				A2F3E4EA92BD0F0B6561F911 /* Settings.swift in Sources */,
@@ -374,7 +382,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_KEY_CFBundleDisplayName = Suyori;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -479,7 +487,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_KEY_CFBundleDisplayName = Suyori;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

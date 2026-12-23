@@ -16,8 +16,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 enum class AccessMode(val label: String, val detail: String) {
-    STANDARD("标准权限", "默认使用所选模型。工作可多次调用模型，读取设备数据发给模型前会询问。"),
-    LOCAL("仅本机", "离线整理清单，暂停聊天和模型查询。");
+    STANDARD("标准权限", "默认使用所选模型。工作可多次调用模型，读取文件或发送设备数据前会询问。"),
+    LOCAL("仅本机", "暂停模型请求和更新检查，仍可浏览本机文件。");
 
     fun effective(selected: Provider?) = selected.takeUnless { this == LOCAL }
 
@@ -34,10 +34,7 @@ internal class Submission(val kind: String, val goal: String, val provider: Prov
         val data = JSONObject().put("v", 1).put("op", "start").put("kind", kind).put("goal", goal)
         if (thread != null) data.put("thread", thread)
         if (replace != null) data.put("replace", replace)
-        if (provider == null) {
-            require(kind == "work")
-            return data.put("model", "")
-        }
+        requireNotNull(provider)
         return data.put("model", requireNotNull(model)).put("provider", provider.id)
             .put(if (kind == "work") "agent" else "stream", true).put("grant", "once")
     }
@@ -146,7 +143,22 @@ class Workspace(app: Application) : AndroidViewModel(app) {
     var error by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
         private set
-    var preview by mutableStateOf("")
+    internal val playback = Playback(viewModelScope)
+    var activity by mutableStateOf(emptyList<ActivityLine>())
+        private set
+    internal var folder by mutableStateOf<LocalFolder?>(null)
+        private set
+    fun pickFolder(uri: android.net.Uri?) {
+        if (writing || (waiting && tool?.action !is DeviceAction.Files)) return
+        folder = try { uri?.let(LocalFolder::selected) } catch (_: Exception) {
+            error = "无法访问这个文件夹，请重新选择"
+            null
+        }
+    }
+    internal fun navigate(folder: LocalFolder?) {
+        if (!waiting && !busy) this.folder = folder
+    }
+    var writing by mutableStateOf(false)
         private set
     var waiting by mutableStateOf(false)
         private set
@@ -156,15 +168,15 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
     fun clearHistory() = execute("clear")
     fun approve(id: Long) = execute("approve", id)
-    fun cancel(id: Long) = execute("cancel", id)
+    fun cancel(id: Long) { if (!writing) execute("cancel", id) }
 
     private val review get() = active?.takeIf { it.thread == current && it.status == "review" }
     val canSend get() = ready && !busy && !waiting && (active == null || review != null)
     private var pendingPhoto: Submission? = null
 
-    fun send(askPhotos: () -> Unit, chooseModel: () -> Unit) {
+    fun send(askPhotos: () -> Unit, chooseModel: () -> Unit, fromOption: Boolean = false) {
         if (!canSend || pendingPhoto != null) return
-        if (PhotoCount.matches(input, tasks.find { it.thread == current })) {
+        if (!fromOption && PhotoCount.matches(input, tasks.find { it.thread == current })) {
             val query = Submission(kind, input, null, null, current, review?.id)
             if (PhotoCount.available(getApplication())) {
                 execute("photo_count", message = query)
@@ -175,11 +187,11 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             return
         }
         val provider = effective
-        if (kind == "chat" && provider == null) {
+        if (provider == null) {
             chooseModel()
             return
         }
-        execute("start", message = Submission(kind, input, provider, provider?.let(models::getValue), current, review?.id))
+        execute("start", message = Submission(kind, input, provider, models.getValue(provider), current, review?.id))
     }
 
     fun photosGranted() {
@@ -241,7 +253,12 @@ class Workspace(app: Application) : AndroidViewModel(app) {
                     last[kind] = current
                     if (remaining.isNotEmpty()) input = remaining
                 }
-                preview = ""
+                val playing = tasks.find { it.id == playback.id }
+                if (playing != null && !playing.active) {
+                    if (playing.status == "saved" && playing.options.isEmpty()) playback.update(playing.text, final = true)
+                    else playback.start(null)
+                }
+                if (op == "clear") playback.start(null)
                 if (op == "cancel") {
                     network?.cancel()
                     waiting = false
@@ -268,25 +285,31 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
     private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
         val prompt = ToolPrompt(action, provider)
+        var selectedFolder: LocalFolder? = null
         val allowed = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
             tool = prompt
             try {
-                prompt.answer.await() && active?.id == id && waiting && !busy
+                val approved = prompt.answer.await() && active?.id == id && waiting && !busy
+                if (approved && action is DeviceAction.Files) selectedFolder = checkNotNull(folder)
+                if (action is DeviceAction.CreateFile) writing = true
+                approved
             } finally {
                 if (tool === prompt) tool = null
             }
         }
+        if (action is DeviceAction.CreateFile) {
+            val status = if (!allowed) "denied" else try {
+                action.execute(getApplication(), selectedFolder).getString("status")
+            } catch (_: Exception) { "unverified" }
+            return JSONObject().put("op", "file_result").put("v", 1).put("id", id)
+                .put("name", action.name).put("status", status)
+        }
         if (!allowed) {
-            withContext(Dispatchers.Main) { if (active?.id == id) preview = "未授权 · " + action.label }
             return JSONObject().put("error", "permission_denied")
         }
         return try {
-            val result = action.execute(getApplication())
-            withContext(Dispatchers.Main) {
-                if (active?.id == id) preview = "已调用 · " + action.label
-            }
-            result
+            action.execute(getApplication(), selectedFolder)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -296,20 +319,48 @@ class Workspace(app: Application) : AndroidViewModel(app) {
 
     private fun plan(request: JSONObject, api: String, id: Long, provider: Provider, token: String) {
         waiting = true
+        playback.start(id)
+        activity = emptyList()
         network = viewModelScope.launch {
             var finished = false
             val reply = withContext(Dispatchers.IO) {
                 runCatching {
                     val url = URL(provider.taskUrl(api))
                     if (request.has("tools")) {
-                        runAgent(api, request, { body -> requestJson(url, token, body) }) {
-                            perform(id, provider, it)
+                        runAgent(api, request, { body ->
+                            val stream = WorkStream(api)
+                            val result = requestJson(url, token, body) { seq, frame ->
+                                stream.receive(seq, frame) { text ->
+                                    withContext(Dispatchers.Main) { if (active?.id == id) playback.update(text) }
+                                }
+                            }
+                            stream.response ?: result
+                        }) { action ->
+                            val receipt = perform(id, provider, action)
+                            val status = when (receipt.optString("error", receipt.optString("status"))) {
+                                "denied", "permission_denied" -> "已拒绝"
+                                "unavailable", "unverified" -> "未完成"
+                                "exists" -> "已跳过"
+                                else -> "已完成"
+                            }
+                            withContext(Dispatchers.Main) {
+                                check(active?.id == id)
+                                val line = ActivityLine(playback.target, status + " · " + action.label)
+                                engine.progress(id, activity.size, line)
+                                activity = activity + line
+                                playback.start(id)
+                            }
+                            if (action is DeviceAction.CreateFile) {
+                                check(engine.execute(receipt).error == null)
+                                finished = true
+                            }
+                            receipt
                         }
                     } else requestJson(url, token, request) { seq, frame ->
                         val result = engine.receive(id, seq, frame)
                         finished = result.finished
                         if (!finished) withContext(Dispatchers.Main) {
-                            if (active?.id == id) preview = result.preview
+                            if (active?.id == id) playback.update(result.preview)
                         }
                         finished
                     }
@@ -317,6 +368,7 @@ class Workspace(app: Application) : AndroidViewModel(app) {
             }
             // 取消后的响应不能覆盖下一个任务。
             operation?.join()
+            writing = false
             if (active?.id == id) {
                 waiting = false
                 if (finished) {

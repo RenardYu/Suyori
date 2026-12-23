@@ -9,7 +9,7 @@ import org.junit.Test
 
 class CoreTest {
     @Test
-    fun reviewAndSaveAcrossJni() {
+    fun emptyModelCannotCreateWorkAcrossJni() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val db = File.createTempFile("review-", ".sqlite", context.cacheDir)
         fun run(op: String, data: JSONObject = JSONObject()): JSONObject {
@@ -18,15 +18,8 @@ class CoreTest {
         }
         try {
             val goal = "出行：车票、背包 🎒"
-            val preview = run("start", JSONObject().put("goal", goal).put("model", ""))
-                .getJSONArray("tasks").getJSONObject(0)
-            assertEquals("review", preview.getString("status"))
-            assertEquals("# 出行\n\n- [ ] 车票\n- [ ] 背包 🎒", preview.getString("text"))
-            val id = preview.getLong("id")
-            val saved = run("approve", JSONObject().put("id", id)).getJSONArray("tasks").getJSONObject(0)
-            assertEquals("saved", saved.getString("status"))
-            assertEquals(preview.getString("text"), saved.getString("text"))
-            assertTrue(run("approve", JSONObject().put("id", id)).has("error"))
+            assertTrue(run("start", JSONObject().put("goal", goal).put("model", "")).has("error"))
+            assertEquals(0, run("list").getJSONArray("tasks").length())
         } finally {
             db.delete()
         }
@@ -142,7 +135,7 @@ class AccessTest {
                     assertEquals("once", cmd.getString("grant"))
                     val snapshot = engine.execute(cmd)
                     assertEquals("planning", snapshot.tasks.first().status)
-                    assertEquals(kind == "chat", checkNotNull(snapshot.request).optBoolean("stream"))
+                    assertTrue(checkNotNull(snapshot.request).optBoolean("stream"))
                     assertEquals(kind == "work", snapshot.request.has("tools"))
                     val id = snapshot.tasks.first().id
                     val action = JSONObject().put("v", 1).put("id", id)
@@ -159,9 +152,7 @@ class AccessTest {
     fun localModeNeverGrantsNetworkAccess() {
         val provider = AccessMode.restore("LOCAL").effective(Provider.DEEPSEEK)
         assertTrue(provider == null)
-        val cmd = Submission("work", "本机", provider, "example").command()
-        assertEquals("", cmd.getString("model"))
-        assertTrue(!cmd.has("grant") && !cmd.has("provider"))
+        assertTrue(runCatching { Submission("work", "本机", provider, "example").command() }.isFailure)
         assertTrue(runCatching { Submission("chat", "本机", provider, "example").command() }.isFailure)
     }
 

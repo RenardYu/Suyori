@@ -1,3 +1,4 @@
+mod agent;
 mod bridge;
 mod conversations;
 mod messages;
@@ -15,6 +16,17 @@ enum Command {
     List {},
     Start(messages::Start),
     PhotoCount(messages::PhotoCount),
+    Progress {
+        id: i64,
+        index: usize,
+        text: String,
+        label: String,
+    },
+    FileResult {
+        id: i64,
+        name: String,
+        status: agent::FileStatus,
+    },
     History {
         thread: i64,
         before: i64,
@@ -47,6 +59,30 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
     let mut api = None;
     let changed = match command {
         Command::List {} => 1,
+        Command::Progress {
+            id,
+            index,
+            text,
+            label,
+        } => {
+            if index >= 3
+                || text.len() > 65536
+                || label.is_empty()
+                || label.len() > 1024
+                || label.chars().any(char::is_control)
+            {
+                return Ok(json!({"error":"操作记录无效"}));
+            }
+            let rows=tx.execute("UPDATE tasks SET activity=json_insert(coalesce(activity,'[]'),'$[#]',json_object('text',?,'label',?))
+                WHERE id=? AND status='planning' AND agent=1 AND json_array_length(coalesce(activity,'[]'))=?",
+                rusqlite::params![text,label,id,index])?;
+            if rows != 1 {
+                return Ok(json!({"error":"任务状态已变化"}));
+            }
+            tx.commit()?;
+            return Ok(json!({"v":1,"recorded":true}));
+        }
+        Command::FileResult { id, name, status } => agent::finish_file(&tx, id, &name, status)?,
         Command::History { thread, before } => {
             let tasks = conversations::earlier(&tx, thread, before)?;
             tx.commit()?;
@@ -121,6 +157,25 @@ pub fn dispatch(path: &str, input: &str) -> String {
     };
     if data.remove("v") != Some(json!(1)) {
         return error("协议版本不匹配");
+    }
+    if data.get("op").is_some_and(|op| op == "agent_frame") {
+        data.remove("op");
+        return serde_json::from_value::<stream::Frame>(Value::Object(data))
+            .ok()
+            .and_then(stream::Frame::decode)
+            .map(|event| event.to_string())
+            .unwrap_or_else(|| error("模型流式响应无效"));
+    }
+    if data.get("op").is_some_and(|op| op == "inspect") {
+        if data.len() != 3 {
+            return error("指令格式错误");
+        }
+        return data
+            .get("api")
+            .and_then(Value::as_str)
+            .and_then(|api| agent::inspect(api, data.get("response")?))
+            .map(|step| step.to_string())
+            .unwrap_or_else(|| error("模型回复或操作格式无效"));
     }
     let Ok(command) = serde_json::from_value(Value::Object(data)) else {
         return error("指令格式错误");

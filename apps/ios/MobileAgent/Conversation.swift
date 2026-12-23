@@ -49,10 +49,11 @@ struct Conversation: View {
                     }
                 }
                 .onChange(of: store.preview) { _, _ in
-                    if job.status == "planning" && store.waiting { proxy.scrollTo("bottom", anchor: .bottom) }
+                    if store.playing == job.id { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
+                .onChange(of: store.prompt?.id) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: job.status) { _, _ in
-                    if job.kind == .chat { proxy.scrollTo("bottom", anchor: .bottom) }
+                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
         }
     }
@@ -62,7 +63,9 @@ private struct Turn: View {
     @ObservedObject var store: Workspace
     let job: Job
     private var live: Bool { job.status == "planning" && store.waiting }
-    private var text: String { live && !store.preview.isEmpty ? store.preview : job.text }
+    private var playing: Bool { store.playing == job.id }
+    private var text: String { playing ? store.preview : job.text }
+    private var lines: [ActivityLine] { job.status == "planning" && playing ? store.activity : job.activity }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -71,20 +74,25 @@ private struct Turn: View {
                 .padding(.leading, 40).frame(maxWidth: .infinity, alignment: .trailing)
             HStack(spacing: 8) {
                 if live { ProgressView().controlSize(.small) }
-                Text(job.model.isEmpty ? "离线整理" : job.model)
+                Text(job.model.isEmpty ? "历史记录" : job.model)
                 Text("·")
                 Text(job.status == "planning" && !live ? "已中断" : job.label)
             }.font(.footnote).foregroundStyle(.secondary)
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                if !line.text.isEmpty { Text(line.text).lineSpacing(6).textSelection(.enabled) }
+                Label(line.label, systemImage: "terminal").font(.subheadline).foregroundStyle(.secondary)
+            }
             if !text.isEmpty { reply }
+            if live, let prompt = store.prompt { FileApproval(store: store, prompt: prompt) }
             if job.status == "failed" {
                 Text(job.failure ?? "旧版未记录具体失败原因。").foregroundStyle(amber)
             }
-            if !live { actions }
+            if !live && !playing { actions }
         }
     }
 
     @ViewBuilder private var reply: some View {
-        if job.kind == .work && text.hasPrefix("# ") {
+        if job.status != "saved" && job.kind == .work && text.hasPrefix("# ") {
             let lines = text.split(separator: "\n").map(String.init)
             Text(String(lines[0].dropFirst(2))).font(.title2.bold()).textSelection(.enabled)
             ForEach(Array(lines.dropFirst().enumerated()), id: \.offset) { _, line in
@@ -115,11 +123,10 @@ private struct Turn: View {
                     .foregroundStyle(.secondary).accessibilityIdentifier("cancel")
             }.disabled(store.busy)
         } else {
-            let edit = job.status == "saved" && job.kind == .work && !store.cloud && job.model.isEmpty
             HStack(spacing: 18) {
-                if edit || job.status != "saved" {
-                    Button(edit ? "基于清单继续修改" : "重新使用输入") {
-                        store.input = edit ? job.text : job.goal
+                if job.status != "saved" && job.text.isEmpty {
+                    Button("重新使用输入") {
+                        store.input = job.goal
                     }.disabled(store.active != nil || !store.input.isEmpty)
                 }
                 if store.sharing && job.status == "saved" {

@@ -51,3 +51,53 @@ actor Engine {
         return Snapshot(tasks: jobs, request: request, api: json?["api"] as? String)
     }
 }
+
+extension Engine {
+    func progress(id: Int, index: Int, line: ActivityLine) throws {
+        let command: [String: Any] = ["v": 1, "op": "progress", "id": id, "index": index,
+                                      "text": line.text, "label": line.label]
+        let (_, reply) = try invoke(JSONSerialization.data(withJSONObject: command))
+        guard reply?["recorded"] as? Bool == true else { throw URLError(.cannotParseResponse) }
+    }
+
+    func inspect(_ response: Data, api: String) throws -> [String: Any] {
+        let command: [String: Any] = ["v": 1, "op": "inspect", "api": api,
+            "response": try JSONSerialization.jsonObject(with: response)]
+        let data = try JSONSerialization.data(withJSONObject: command)
+        guard let result = ma_call("", String(decoding: data, as: UTF8.self)) else { throw URLError(.cannotParseResponse) }
+        defer { ma_free(result) }
+        guard let step = try JSONSerialization.jsonObject(with: Data(String(cString: result).utf8)) as? [String: Any],
+              step["error"] == nil else { throw URLError(.cannotParseResponse) }
+        return step
+    }
+}
+
+// 工具推理的分片在内存中拼接。每次请求重置序号，只把公开正文给界面。
+actor WorkStream {
+    let api: String
+    private var state: [String: Any]?
+    private var text = ""
+    private(set) var response: Data?
+    init(api: String) { self.api = api }
+
+    func receive(_ seq: Int, _ frame: String, update: @MainActor (String) -> Void) async throws -> Bool {
+        var command: [String: Any] = ["v": 1, "op": "agent_frame", "api": api, "seq": seq, "frame": frame]
+        if let state { command["state"] = state }
+        let data = try JSONSerialization.data(withJSONObject: command)
+        guard let result = ma_call("", String(decoding: data, as: UTF8.self)) else { throw URLError(.cannotParseResponse) }
+        defer { ma_free(result) }
+        guard let event = try JSONSerialization.jsonObject(with: Data(String(cString: result).utf8)) as? [String: Any],
+              event["error"] == nil else { throw URLError(.cannotParseResponse) }
+        state = event["state"] as? [String: Any]
+        if let delta = event["delta"] as? String, !delta.isEmpty {
+            text += delta
+            guard text.utf8.count <= 65536 else { throw URLError(.dataLengthExceedsMaximum) }
+            await update(text)
+        }
+        if let object = event["response"] {
+            response = try JSONSerialization.data(withJSONObject: object)
+            return true
+        }
+        return false
+    }
+}

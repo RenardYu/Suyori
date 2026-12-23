@@ -16,8 +16,8 @@ enum AccessMode: String, CaseIterable {
     var label: String { self == .local ? "仅本机" : "标准权限" }
     var detail: String {
         switch self {
-        case .standard: "追问会携带本会话最近的完整问答，保存清单前需确认。"
-        case .local: "离线整理清单，暂停聊天和模型查询。"
+        case .standard: "工作可多次调用模型，访问文件前会询问。"
+        case .local: "暂停模型请求，仍可浏览本机文件。"
         }
     }
 }
@@ -46,7 +46,7 @@ struct AccessSheet: View {
                     }
                     Divider().padding(.vertical, 10)
                     Toggle("显示系统分享入口", isOn: $store.sharing).padding(.horizontal, 14).accessibilityIdentifier("sharing")
-                    Text("聊天记录和清单草稿保存在本机。分享时由你选择接收方。")
+                    Text("对话保存在本机。分享时由你选择接收方。")
                         .font(.footnote).foregroundStyle(.secondary).padding(14)
                 }.padding(16)
             }

@@ -22,17 +22,6 @@ struct Settings: View {
                             Text("待接入").font(.footnote).foregroundStyle(.secondary)
                         }.padding(16)
                     }.background(.white, in: .rect(cornerRadius: 22))
-                    Button {
-                        store.select(nil)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Image(systemName: "checklist").font(.title3).foregroundStyle(accent)
-                                .frame(width: 40, height: 40).background(accent.opacity(0.09), in: .rect(cornerRadius: 13))
-                            description("离线整理", "按标点或换行拆分，不调用 AI")
-                            status(store.selected == nil)
-                        }.padding(16).background(.white, in: .rect(cornerRadius: 22))
-                    }.buttonStyle(.plain).accessibilityIdentifier("offline")
                 }.padding(20)
             }
             .background(paper)

@@ -100,12 +100,45 @@ class DeviceAgentTest {
                 assertEquals("function_call_output",item.getString("type"))
                 assertEquals("i",item.getString("call_id"))
                 assertEquals("permission_denied",JSONObject(item.getString("output")).getString("error"))
-                JSONObject("""{"status":"completed","output":[]}""")
+                JSONObject("""{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已拒绝"}]}]}""")
             }
         }, {
             assertEquals(DeviceAction.Images(7),it)
             JSONObject().put("error","permission_denied")
         })
         assertEquals(2,count)
+    }
+
+    @Test fun fileToolsAndClarificationAreDifferentSteps() = runBlocking {
+        var count = 0
+        fun proposal(name: String, args: String): JSONObject {
+            val data = call("step$count")
+            val f = data.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+                .getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function")
+            f.put("name",name).put("arguments",args)
+            return data
+        }
+        val db = File.createTempFile("agent-", ".sqlite", context.cacheDir)
+        try {
+            val engine = Engine(db.path)
+            val start = engine.execute(Submission("work","整理文件",Provider.DEEPSEEK,"example").command())
+            val request = checkNotNull(start.request)
+            assertFalse(request.toString().contains("save_checklist"))
+            val reply = runAgent("chat", request, {
+                if (count++ == 0) proposal("list_files", "{}")
+                else proposal("ask_user", """{"question":"按什么整理？","options":["日期","类型"]}""")
+            }, {
+                assertEquals(DeviceAction.ListFiles, it)
+                JSONObject().put("entries", org.json.JSONArray())
+            })
+            val saved = engine.execute(JSONObject().put("v",1).put("op","complete")
+                .put("id",start.tasks.single().id).put("response",reply)).tasks.single()
+            assertEquals(listOf("日期","类型"),saved.options)
+            assertFalse(saved.active)
+            val next = engine.execute(Submission("work","按大小",Provider.DEEPSEEK,"example",saved.thread).command())
+            assertEquals(saved.thread, next.tasks.single().thread)
+            assertTrue(checkNotNull(next.request).toString().contains("按什么整理"))
+            assertTrue(inspect("chat", proposal("read_text_file", """{"name":"../a.txt"}""")).has("error"))
+        } finally { db.delete() }
     }
 }

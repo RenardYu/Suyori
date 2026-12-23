@@ -35,6 +35,8 @@ pub struct Start {
     #[serde(default)]
     agent: bool,
     #[serde(default)]
+    platform: provider::Platform,
+    #[serde(default)]
     kind: Kind,
     thread: Option<i64>,
     replace: Option<i64>,
@@ -48,6 +50,7 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
         grant,
         stream: streaming,
         agent,
+        platform,
         kind,
         thread,
         replace,
@@ -70,50 +73,39 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     if agent && (streaming || chat || model.is_empty()) {
         return Ok(Err("手机工具需要工作模式和已配置的模型"));
     }
-    if chat && model.is_empty() {
-        return Ok(Err("聊天需要先选择联网模型"));
+    if model.is_empty() {
+        return Ok(Err("请先选择模型"));
     }
-    let mut request = None;
-    let (status, draft) = if model.is_empty() {
-        let Some(plan) = Checklist::local(goal) else {
-            return Ok(Err("请填写标题和 1 至 30 条待办，每条最多 240 字"));
+    if grant.is_none() {
+        return Ok(Err("请先允许向所选模型发送本次输入"));
+    }
+    let history = if let Some(id) = thread {
+        let Some(history) = conversations::context(tx, id, provider.id(), model)? else {
+            return Ok(Err("请切回原服务或新建会话。旧版会话需选择原模型。"));
         };
-        ("review", Some(plan.render()))
+        history
     } else {
-        if grant.is_none() {
-            return Ok(Err("请先允许向所选模型发送本次输入"));
-        }
-        let history = if let Some(id) = thread {
-            let Some(history) = conversations::context(tx, id, provider.id(), model)? else {
-                return Ok(Err("请切回原服务或新建会话。旧版会话需选择原模型。"));
-            };
-            history
-        } else {
-            Vec::new()
-        };
-        let (route, mut body) = provider::request(&provider, model, goal, chat, history);
-        if agent {
-            provider::enable_device_tools(&mut body, route);
-        }
-        if streaming {
-            body["stream"] = json!(true);
-        }
-        request = Some((route, body));
-        ("planning", None)
+        Vec::new()
     };
-    let api = request.as_ref().map(|r| r.0);
-    let state = (streaming && api.is_some()).then_some("{}");
+    let (route, mut body) = provider::request(&provider, model, goal, chat, history);
+    if agent {
+        provider::enable_agent(&mut body, route, platform);
+    }
+    if streaming {
+        body["stream"] = json!(true);
+    }
+    let state = streaming.then_some("{}");
     if !conversations::replace_review(tx, thread, replace)? {
         return Ok(Err("待审清单已变化，请重新查看"));
     }
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO tasks(goal,model,status,draft,api,stream_state,kind,thread_id,work_thread,provider,agent) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        params![goal, model, status, draft, api, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), api.map(|_|provider.id()),agent],
+        "INSERT OR IGNORE INTO tasks(goal,model,status,draft,api,stream_state,kind,thread_id,work_thread,provider,agent) VALUES(?,?,'planning',NULL,?,?,?,?,?,?,?)",
+        params![goal, model, route, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), provider.id(),agent],
     )?;
     if inserted != 1 {
         return Ok(Err("已有任务正在处理，请先完成或取消"));
     }
-    Ok(Ok(request))
+    Ok(Ok(Some((route, body))))
 }
 
 pub fn complete(
@@ -142,8 +134,12 @@ pub fn complete(
             return tx.execute("UPDATE tasks SET status='saved', artifact=?, stream_state=NULL, preview=NULL WHERE id=? AND status='planning'",params![text,id]);
         }
         (None, Some("未收到完整的文本回复。".into()))
-    } else if agent && !response["error"].is_null() {
-        (None, Some("手机工具响应无效。".into()))
+    } else if agent {
+        if let Some(q) = provider::Question::parse(&route, response) {
+            return tx.execute("UPDATE tasks SET status='saved',artifact=?,options=?,preview=NULL WHERE id=? AND status='planning'",
+                params![q.question, json!(q.options).to_string(), id]);
+        }
+        (None, Some("模型回复或操作格式无效，请重试。".into()))
     } else if let Some(plan) = Checklist::from_completion(&route, response) {
         (Some(plan.render()), None)
     } else {

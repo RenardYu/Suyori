@@ -18,6 +18,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -31,7 +33,7 @@ internal val ink = Color(0xFF181A1E)
 internal val mist = Color(0xFFEFEFF1)
 internal val quiet = Color(0xFF686A71)
 internal val amber = Color(0xFFA34518)
-internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES }
+internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES }
 
 @Composable
 internal fun Home(store: Workspace = viewModel()) {
@@ -73,9 +75,9 @@ internal fun Home(store: Workspace = viewModel()) {
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (current != null) key(current.thread) { Conversation(store, current) }
-                else if (!store.cloud && store.kind == "chat") {
+                else if (!store.cloud) {
                     TextButton({ show(Panel.MODELS) }) {
-                        Text(if (store.mode == AccessMode.LOCAL) "仅本机模式 · 调整权限" else "选择模型，开始聊天")
+                        Text(if (store.mode == AccessMode.LOCAL) "仅本机模式 · 调整权限" else "选择模型")
                     }
                 }
             }
@@ -90,6 +92,7 @@ internal fun Home(store: Workspace = viewModel()) {
     }
     when (panel) {
         Panel.MODELS -> Settings(store) { panel = null }
+        Panel.FILES -> FilePanel(store) { panel = null }
         Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
@@ -143,17 +146,35 @@ private fun Conversation(store: Workspace, job: Record) {
 private fun Turn(store: Workspace, job: Record) {
     val context = LocalContext.current
     val live = job.status == "planning" && store.waiting
-    val body = if (live) store.preview.ifEmpty { job.text } else job.text
+    val playing = store.playback.id == job.id
+    val body = if (playing) store.playback.visible else job.text
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(job.goal, Modifier.align(Alignment.End).widthIn(max = 300.dp)
             .background(mist, RoundedCornerShape(22.dp)).padding(horizontal = 16.dp, vertical = 12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (live) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "离线整理" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else job.label,
+            Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "历史记录" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else job.label,
                 Modifier.padding(start = if (live) 8.dp else 0.dp), color = quiet, fontSize = 13.sp)
         }
+        val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
+        steps.forEach { step ->
+            if (step.text.isNotEmpty()) Text(step.text, lineHeight = 26.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("›_", color = quiet, fontSize = 12.sp, modifier = Modifier.border(1.dp, mist, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp))
+                Text(step.label, Modifier.padding(start = 9.dp), color = quiet, fontSize = 14.sp)
+            }
+        }
+        if (body.isNotEmpty()) SelectionContainer {
+            if (job.status != "saved" && job.kind == "work" && body.startsWith("# ") && body.contains("\n- [ ] ")) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(body.lineSequence().first().removePrefix("# "), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                body.lineSequence().drop(1).filter { it.isNotBlank() }.forEach {
+                    Row { Text("○   ", color = quiet); Text(it.removePrefix("- [ ] "), lineHeight = 25.sp) }
+                }
+            } else Text(body, lineHeight = 26.sp)
+        }
         if (live) store.tool?.let { prompt ->
-            key(prompt) {
+            if (prompt.action is DeviceAction.Files) FilePrompt(store, prompt, prompt.action)
+            else key(prompt) {
                 val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                     prompt.answer.complete(PhotoCount.available(context))
                 }
@@ -170,27 +191,17 @@ private fun Turn(store: Workspace, job: Record) {
                 }
             }
         }
-        if (body.isNotEmpty()) SelectionContainer {
-            if (job.kind == "work" && body.startsWith("# ") && body.contains("\n- [ ] ")) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(body.lineSequence().first().removePrefix("# "), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                body.lineSequence().drop(1).filter { it.isNotBlank() }.forEach {
-                    Row { Text("○   ", color = quiet); Text(it.removePrefix("- [ ] "), lineHeight = 25.sp) }
-                }
-            } else Text(body, lineHeight = 26.sp)
-        }
         if (job.status == "failed") Text(job.failure.ifBlank { "旧版未记录具体失败原因。" }, color = amber)
         if (job.status == "review") Text(if (store.cloud) "可直接输入修改意见，确认后保存到本机" else "确认后保存到本机", color = quiet, fontSize = 13.sp)
         if (job.status == "planning" && !live) Text("仅保留已收到的预览。取消后可重新使用输入。")
-        if (!live) Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!live && !playing) Row(verticalAlignment = Alignment.CenterVertically) {
             if (job.active) {
                 if (job.status == "review") Button({ store.approve(job.id) }, enabled = !store.busy) { Text("确认保存") }
                 TextButton({ store.cancel(job.id) }, enabled = !store.busy) { Text("取消任务", color = quiet) }
             } else {
-                val edit = job.status == "saved" && job.kind == "work" && job.model.isEmpty() && !job.photoCount && !store.cloud
-                if (edit || job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
-                    store.input = if (edit) job.text else job.goal
-                },
-                    enabled = store.active == null && store.input.isEmpty()) { Text(if (edit) "基于清单继续修改" else "重新使用输入") }
+                if (job.status == "failed" || (job.status == "cancelled" && job.text.isEmpty())) TextButton({
+                    store.input = job.goal
+                }, enabled = store.active == null && store.input.isEmpty()) { Text("重新使用输入") }
                 if (job.status == "saved" && store.sharing) TextButton({
                     val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, job.text)
                     context.startActivity(Intent.createChooser(send, "分享"))
@@ -200,10 +211,35 @@ private fun Turn(store: Workspace, job: Record) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Composer(store: Workspace, show: (Panel) -> Unit) {
     val focus = LocalFocusManager.current
-    var examples by remember { mutableStateOf(false) }
+    val fieldFocus = remember { FocusRequester() }
+    val question = store.tasks.find { it.thread == store.current && it.options.isNotEmpty() }
+    var showOptions by remember(question?.id) { mutableStateOf(question != null && store.input.isEmpty()) }
+    if (question != null && !store.waiting && !store.busy) {
+        if (!showOptions) TextButton({ showOptions = true }) { Text("查看选项") }
+        else ModalBottomSheet(onDismissRequest = { showOptions = false }, containerColor = Color.White,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, bottom = 24.dp)) {
+                Text(question.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 12.dp))
+                question.options.forEach { answer ->
+                    HorizontalDivider(color = mist)
+                    Text(answer, Modifier.fillMaxWidth().clickable(enabled = store.input.isEmpty() && store.active == null) {
+                        showOptions = false
+                        store.input = answer
+                        store.send({}, { show(Panel.MODELS) }, fromOption = true)
+                    }.padding(vertical = 16.dp), color = if (store.input.isEmpty()) ink else quiet)
+                }
+                HorizontalDivider(color = mist)
+                Text("自己输入…", Modifier.fillMaxWidth().clickable {
+                    showOptions = false
+                    fieldFocus.requestFocus()
+                }.padding(vertical = 16.dp), color = accent)
+            }
+        }
+    }
     val chat = store.kind == "chat"
     val canSend = store.canSend
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -213,36 +249,24 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
     Surface(Modifier.fillMaxWidth().padding(vertical = 12.dp), color = Color.White,
         shape = RoundedCornerShape(28.dp), shadowElevation = 6.dp) {
         Column(Modifier.padding(6.dp)) {
-            BasicTextField(store.input, { store.input = it }, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            BasicTextField(store.input, { store.input = it }, Modifier.fillMaxWidth().focusRequester(fieldFocus).padding(horizontal = 14.dp, vertical = 12.dp),
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink, fontSize = 17.sp),
                 maxLines = 5, decorationBox = { field ->
                     Box {
                         if (store.input.isEmpty()) Text(when {
                             store.current != null -> "继续追问…"
                             chat -> "想问点什么？"
-                            store.cloud -> "描述你想完成的事…"
-                            else -> "整理清单，例如出行：订票、收拾行李"
+                            else -> "描述你想完成的事…"
                         }, color = Color(0xFF87898F), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         field()
                     }
                 })
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box {
-                    IconButton({ examples = true }) { Glyph("添加") }
-                    DropdownMenu(examples, { examples = false }) {
-                        val options = if (chat) listOf("解释一个概念", "帮我润色这段话", "总结以下内容") else samples
-                        options.forEach { text ->
-                            DropdownMenuItem({ Text(text.substringBefore("：")) }, onClick = {
-                                store.input += (if (store.input.isBlank()) "" else "\n") + text
-                                examples = false
-                            })
-                        }
-                    }
-                }
+                IconButton({ show(Panel.FILES) }, enabled = !store.busy && !live) { Glyph("添加") }
                 Text(store.mode.label, Modifier.clickable { show(Panel.ACCESS) }.padding(vertical = 6.dp).background(mist, CircleShape)
                     .padding(horizontal = 10.dp, vertical = 7.dp), color = ink, fontSize = 13.sp)
                 Spacer(Modifier.width(6.dp))
-                Text((store.effective?.let(store.models::getValue) ?: if (chat) "选择模型" else "离线整理") + " ﹀",
+                Text((store.effective?.let(store.models::getValue) ?: "选择模型") + " ﹀",
                     Modifier.weight(1f).clickable { show(Panel.MODELS) }.padding(vertical = 10.dp, horizontal = 4.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.End, color = ink, fontSize = 13.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -250,7 +274,7 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                     focus.clearFocus()
                     if (live) store.active?.let { store.cancel(it.id) }
                     else store.send({ photos.launch(PhotoCount.permissions) }, { show(Panel.MODELS) })
-                }, enabled = live || canSend) {
+                }, enabled = !store.writing && (live || canSend)) {
                     Box(Modifier.size(38.dp).background(if (live || canSend) ink else Color(0xFFC7C9CF), CircleShape),
                         contentAlignment = Alignment.Center) { Glyph(if (live) "停止" else "发送", Color.White) }
                 }

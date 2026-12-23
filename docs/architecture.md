@@ -1,20 +1,20 @@
 # 手机上的任务工作区
 
-**SwiftUI 和 Compose 负责交互，Rust 在手机进程内负责消息和任务。** 普通问答只产生文本，工作清单经过审阅才成为成果。手机不需要常驻电脑、远程桌面或自建中转服务。
+**SwiftUI 和 Compose 负责交互，Rust 在手机进程内负责消息和任务。** 工作回复和聊天都按节奏显示，文件访问由系统和用户授权。手机不需要常驻电脑、远程桌面或自建中转服务。
 
-## Android 工作会话（构建 9）
+## 工作会话（构建 11）
 
-**一个会话可以多次追问，一次发送也可以执行多步。** 侧栏按首问分组，模型与工具之间的往返不产生额外任务。普通回答直接显示，清单仍需用户确认保存。工具能做什么由手机上的执行器决定。系统权限与模型调用授权分开检查。
+**一个会话可以多次追问，一次发送也可以执行多步。** 侧栏按首问分组，模型与工具之间的往返不产生额外任务。普通回答直接结束。必要追问显示选项，用户可以自己输入。工具能做什么由手机上的执行器决定。系统权限与模型调用授权分开检查。
 
 ```mermaid
 sequenceDiagram
     actor U as 用户
-    participant A as Android 工作区
+    participant A as 手机工作区
     participant R as Rust / SQLite
     participant M as 已选模型
-    participant S as Android 系统
+    participant S as 手机系统
     U->>A: 发送目标或追问
-    alt 明确的本机图片计数
+    alt Android 本机图片计数
         A->>S: 按需发起系统照片授权
         S-->>A: 异步返回全部、部分或拒绝
         A->>S: 授权后后台同步查询 MediaStore 入库时间
@@ -22,28 +22,38 @@ sequenceDiagram
         A->>R: JNI 同步 photo_count
         R-->>A: 事务提交后 ACK，原会话显示结果
     else 已配置模型的工作请求
-        A->>R: JNI 同步 start，带会话 ID 和一次授权
+        A->>R: JNI 或 C 同步 start，带会话 ID 和一次授权
         R-->>A: 提交后返回本轮 ID、历史及工具定义
         loop 最多 4 次推理
             A->>M: 异步 HTTPS POST，首次目标或附工具回执
-            M-->>A: 完整 JSON
+            M-->>A: SSE 分片或完整 JSON
+            A->>R: 同步解析工作流分片，终帧校验工具
+            R-->>A: 正文增量或已验证提案
             alt 原生工具提案
                 A->>A: 校验白名单、参数、调用 ID 和次数
                 A->>U: 在原对话展示操作及回传范围
                 U-->>A: 允许一次或拒绝
                 opt 允许
                     A->>S: 需要时申请权限，再调用系统 API
-                    S-->>A: 数值、启动请求结果或失败
+                    S-->>A: 文件内容、数值、写入回读或失败
+                    A->>R: 同步记录进度，新建文件另交 file_result
+                    R-->>A: SQLite 提交后 ACK，新建文件结束本轮
                 end
-            else 文本或清单
+            else 文本或必要追问
                 A->>R: JNI 同步 complete，结束循环
-                R-->>A: 事务提交后 ACK，回答或待审清单
+                R-->>A: 事务提交后 ACK，回答或问题及选项
             end
         end
     end
 ```
 
-设置页只报告已请求打开。Android 没有返回用户是否修改设置的回执。设备工具目前限于 Android。模拟器与真实服务的验证范围分别记录，不能用模拟模型结果推断真机权限或服务兼容性。
+设置页只报告已请求打开。Android 没有返回用户是否修改设置的回执。电量、空间、相册与系统设置目前限于 Android。模拟器与真实服务的验证范围分别记录，不能用模拟模型结果推断真机权限或服务兼容性。
+
+### 文件与输出节奏
+
+Android 使用 [Storage Access Framework](https://developer.android.com/training/data-storage/shared/documents-files)，iOS 使用[系统目录选择器和文件协调](https://developer.apple.com/documentation/uikit/providing-access-to-directories)。当前工作目录由用户选择和切换，模型只提供文件名。应用不持久化目录授权，不扫描整机。系统文件提供器可能连接云盘。列目录和读取文本分别请求一次发送许可。新建 TXT 需展示完整内容，不覆盖已有文件。文件写入和 SQLite 记录无法原子提交，异常中断后应核对目录。
+
+两端以约 32 毫秒为刷新间隔，小批量显示正文，积压时加快。终帧后最多按 26 个刷新周期消化余量，实际时间受设备负载影响。仅正文进入缓冲。工具参数、推理和凭据不显示。已执行的操作保留简短状态，历史消息直接展示。应用直连所选模型，不依赖自建服务器。
 
 ### 参考实现与取舍
 
@@ -59,8 +69,8 @@ sequenceDiagram
 flowchart LR
   U[用户输入目标] --> N[SwiftUI / Compose]
   N -->|点击发送| G{仅本机或标准权限}
-  G -->|离线清单或本次请求授权 · 同步 JSON v1 · C / JNI| R[Rust 消息与任务引擎]
-  R -->|离线整理| V[工具参数校验]
+  G -->|本次请求授权 · 同步 JSON v1 · C / JNI| R[Rust 消息与任务引擎]
+  G -->|本机浏览| B[系统授权目录]
   R -->|会话追问 · 按会话和服务商同步读取| D[(SQLite)]
   D -->|最近完整问答 · 同步返回| R
   R -->|选择协议并生成请求体| H[原生网络层]
@@ -71,11 +81,11 @@ flowchart LR
   H -->|同步 event 或 complete · 任务 ID| R
   R -->|SQLite 提交后 ACK · 预览或终态| N
   R -->|聊天 · 完整文本| T[本机记录]
-  R -->|模型提案| V
-  V -->|SQLite 提交草稿后返回| A{用户审阅}
+  R -->|模型提案| V[工具参数校验]
+  V -->|显示操作范围和参数| A{用户授权}
   A -->|拒绝| C[已取消]
-  A -->|确认当前任务 ID| W[保存清单]
-  W -->|事务提交后 ACK| F[工作区成果]
+  A -->|确认本次操作| W[原生工具]
+  W -->|回执及事务提交后 ACK| F[操作记录]
   F -->|用户主动点击| S[系统分享面板]
   classDef gate fill:#fff0cd,stroke:#bc7a23,color:#442a0b
   classDef done fill:#ddf5ef,stroke:#207f6f,color:#17423e
@@ -97,12 +107,12 @@ flowchart LR
 | apps/ios 与 apps/android | SwiftUI、Compose 直接持有界面生命周期、网络、本机凭据和系统分享 | 两端有重复工作。若界面趋同再对比 KMP。iOS 后续用 App Intents、EventKit，Android 优先 Intent，逐项验证系统授权 |
 | crates/agent-core | Rust 共用解析、策略、状态迁移和 SQLite 事务，保证审批语义一致 | 交叉编译有成本。先用一个 crate 分模块，在有独立调用者时再拆分。模型延迟单独测量 |
 | 原生桥 | iOS 静态库配 C ABI，Android 动态库配 JNI，共用 UTF-8 JSON | 序列化有成本，接口增多或出现流式高频回调再比较 UniFFI。禁止跨边界持有数据库句柄和 UI 对象 |
-| Provider | 离线整理、OpenAI Responses 或两家的 Chat Completions，按工具能力选择，原生端发起 HTTPS | 固定目的地避免密钥随重定向外发。每家一份本机配置，凭据由 Keychain 或 Keystore 保护。WorkBuddy 待授权，GPT-6 系列提前选择 Responses，其他模型的工具能力仍需逐一验证 |
+| Provider | OpenAI Responses 或两家的 Chat Completions，按工具能力选择，原生端发起 HTTPS | 固定目的地避免密钥随重定向外发。每家一份本机配置，凭据由 Keychain 或 Keystore 保护。WorkBuddy 待授权，GPT-6 系列提前选择 Responses，其他模型的工具能力仍需逐一验证 |
 | 本地工作区 | SQLite 将审批和成果绑定，同步提交后才显示成功 | 历史有隐私成本，设备沙箱内明文保存。多设备同步与长期记忆须另行设计；仅有偏好时用原生键值存储更轻 |
 
 ## 后续验收门槛
 
 1. 在两端真机分别记录冷启动、首次打开工作区、连续 100 次离线任务的 p50/p95、峰值内存和包体积。区分桥接、SQLite、网络耗时，再决定是否缓存连接或改用类型化桥接。
-2. 当前已支持把旧清单放回输入框生成新草稿。下一条链路支持系统分享传入、展示差异和撤销。增加日历工具前验证拒绝授权、撤销权限及进程中断后的幂等性。系统分享面板弹出不能推断消息已送达。
+2. 已支持选择目录和新建文本。下一条链路支持系统分享传入、展示差异和撤销。增加日历工具前验证拒绝授权、撤销权限及进程中断后的幂等性。系统分享面板弹出不能推断消息已送达。
 3. 在现有调用次数限制外补充整轮耗时和费用预算。Skills 仅声明指令与工具需求，MCP 连接按来源授权，扩展不得下载执行任意原生代码。
 4. GitHub Actions 先跑测试与未签名模拟器构建、Android 调试构建和 Lint。后续发布单独审批带签名的 APK/AAB、TestFlight、校验和、版本清单和变更说明。更新入口按平台分流，发布与签名不属于普通 CI。

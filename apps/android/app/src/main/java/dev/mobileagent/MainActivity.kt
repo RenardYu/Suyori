@@ -29,12 +29,6 @@ import androidx.compose.ui.unit.dp
 
 internal val accent = Color(0xFF3262ED)
 internal val paper = Color(0xFFFAFAFA)
-internal val samples = listOf(
-    "周末出行：订车票、确认住宿、带充电器",
-    "统计最近一周的图片数量",
-    "采购清单：牛奶、咖啡豆、全麦面包"
-)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -101,13 +95,6 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
                     HorizontalDivider(color = paper)
                 }
                 ServiceRow("W", Color(0xFF8054CE), "WorkBuddy", "需要官方应用授权", "待接入", null)
-                Spacer(Modifier.height(12.dp))
-                Surface(shape = RoundedCornerShape(18.dp), color = paper) {
-                    Box(Modifier.padding(horizontal = 12.dp)) {
-                        ServiceRow("✓", Color(0xFF62766F), "离线整理", "按标点或换行拆分，不调用 AI",
-                            if (!store.cloud) "使用中" else "切换", { applyChange { it.select(null) } })
-                    }
-                }
             } else {
                 var draft by remember(provider) { mutableStateOf("") }
                 var deleting by remember { mutableStateOf(false) }

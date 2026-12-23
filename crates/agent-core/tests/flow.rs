@@ -39,14 +39,13 @@ fn completion() -> Value {
 }
 
 #[test]
-fn offline_reopen_approve_once() {
+fn empty_model_rejected_and_legacy_review_reopens() {
     let db = Workspace::new();
-    let start = db.run(json!({"op":"start","goal":"出行：车票、住宿\n行李 🎒","model":""}));
-    assert!(start["request"].is_null());
-    assert_eq!(
-        start["tasks"][0]["text"],
-        "# 出行\n\n- [ ] 车票\n- [ ] 住宿\n- [ ] 行李 🎒"
-    );
+    let start = db.run(json!({"op":"start","goal":"出行：车票、住宿","model":""}));
+    assert!(start["error"].is_string());
+    assert_eq!(db.run(json!({"op":"list"}))["tasks"], json!([]));
+    db.cloud();
+    let start = db.run(json!({"op":"complete","id":1,"response":completion()}));
     assert_eq!(db.run(json!({"op":"list"})), start);
     assert!(db.cloud()["error"].is_string());
     assert!(db.run(json!({"op":"approve","id":1,"text":"替换"}))["error"].is_string());
@@ -78,7 +77,8 @@ fn cancelled_callback_cannot_affect_next_task() {
 #[test]
 fn provider_has_no_history_and_requires_review() {
     let db = Workspace::new();
-    db.run(json!({"op":"start","goal":"private note","model":""}));
+    db.run(json!({"op":"start","goal":"private note","grant":"once","model":"example"}));
+    db.run(json!({"op":"complete","id":1,"response":completion()}));
     db.run(json!({"op":"approve","id":1}));
     let req = db.cloud();
     assert!(!req["request"].to_string().contains("private note"));
@@ -93,8 +93,8 @@ fn provider_has_no_history_and_requires_review() {
     let saved = db.run(json!({"op":"approve","id":2}));
     let text = &saved["tasks"][0]["text"];
     let next = db.run(json!({"op":"start","goal":text,"model":""}));
-    assert_eq!(next["tasks"][0]["text"], *text);
-    assert_eq!(next["tasks"][1]["status"], "saved");
+    assert!(next["error"].is_string());
+    assert_eq!(db.run(json!({"op":"list"}))["tasks"][0]["text"], *text);
 }
 
 #[test]
@@ -146,7 +146,8 @@ fn validate_version_fields_and_size() {
 #[test]
 fn concurrent_approvals_have_one_winner() {
     let db = Workspace::new();
-    db.run(json!({"op":"start","goal":"test","model":""}));
+    db.cloud();
+    db.run(json!({"op":"complete","id":1,"response":completion()}));
     std::thread::scope(|pool| {
         let approve = || db.run(json!({"op":"approve","id":1}));
         let other = pool.spawn(approve);
@@ -463,7 +464,7 @@ fn conversations_resume_without_leaking_other_chats_or_partial_turns() {
 fn reject_unknown_work_cross_provider_and_ungranted_context() {
     let db = Workspace::new();
     answer(&db, &ask(&db, None, "私密"), "答");
-    let work = db.run(json!({"op":"start","model":"","goal":"工作"}));
+    let work = db.cloud();
     db.run(json!({"op":"cancel","id":work["tasks"][0]["id"]}));
     for result in [
         ask(&db,Some(999),"未知"),ask(&db,Some(2),"工作"),
@@ -509,7 +510,7 @@ fn context_limit_does_not_truncate_visible_history() {
 }
 
 #[test]
-fn revise_review_in_one_work_thread_and_clear_safely() {
+fn follow_legacy_review_in_one_work_thread_and_clear_safely() {
     let db = Workspace::new();
     db.cloud();
     db.run(json!({"op":"complete","id":1,"response":completion()}));
@@ -525,7 +526,7 @@ fn revise_review_in_one_work_thread_and_clear_safely() {
     assert_eq!(row["title"], "准备汇报");
     let body = &follow["request"];
     assert_eq!(body["tool_choice"], "auto");
-    assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+    assert!(!body["tools"].to_string().contains("save_checklist"));
     assert_eq!(body["messages"][1]["content"], "准备汇报");
     assert!(body["messages"][2]["content"]
         .as_str()
@@ -539,11 +540,10 @@ fn revise_review_in_one_work_thread_and_clear_safely() {
         .as_str()
         .unwrap()
         .contains("完成 PPT"));
-    let review = db.run(json!({"op":"complete","id":row["id"],"response":completion()}));
-    assert_eq!(review["tasks"][0]["status"], "review");
     let clear = db.run(json!({"op":"clear"}));
     assert_eq!(clear["tasks"][0]["thread"], row["id"]);
-    assert_eq!(clear["tasks"][0]["status"], "review");
+    let reply = db.run(json!({"op":"complete","id":row["id"],"response":{"choices":[{"finish_reason":"stop","message":{"content":"已加入演练"}}]}}));
+    assert_eq!(reply["tasks"][0]["status"], "saved");
 }
 
 #[test]
@@ -588,4 +588,153 @@ fn agent_only_accepts_approved_route_and_valid_results() {
     assert_eq!(done["tasks"][0]["status"], "saved");
     assert_eq!(done["tasks"][0]["text"], "你好呀");
     assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+}
+
+#[test]
+fn question_is_a_finished_turn_with_choices_and_custom_reply() {
+    for model in ["gpt-6", "example"] {
+        let db = Workspace::new();
+        let start = json!({"op":"start","model":model,"agent":true,"platform":"ios","goal":"帮我对比文件","grant":"once"});
+        let body = &db.run(start.clone())["request"];
+        assert!(!body.to_string().contains("save_checklist"));
+        assert!(!body.to_string().contains("device_status"));
+        assert_eq!(body["tool_choice"], "auto");
+        let args = json!({"question":"按什么比较？","options":["文件名","正文"]}).to_string();
+        let response = if model == "gpt-6" {
+            json!({"status":"completed","output":[{"type":"function_call","name":"ask_user","arguments":args}]})
+        } else {
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","function":{"name":"ask_user","arguments":args}}]}}]})
+        };
+        db.run(json!({"op":"complete","id":1,"response":response}));
+        let reopened = db.run(json!({"op":"list"}));
+        assert_eq!(reopened["tasks"][0]["status"], "saved");
+        assert_eq!(reopened["tasks"][0]["options"], json!(["文件名", "正文"]));
+        assert!(db.run(json!({"op":"approve","id":1}))["error"].is_string());
+        let mut next = start;
+        next["thread"] = json!(1);
+        next["goal"] = json!("按数量");
+        let follow = db.run(next);
+        assert_eq!(follow["tasks"][0]["thread"], 1);
+        assert_eq!(follow["tasks"][0]["options"], json!([]));
+        for snippet in ["按什么比较", "正文", "按数量"] {
+            assert!(follow["request"].to_string().contains(snippet));
+        }
+        let bad = db.run(json!({"op":"complete","id":2,"response":completion()}));
+        assert_eq!(bad["tasks"][0]["status"], "failed");
+    }
+}
+
+#[test]
+fn file_calls_are_scoped_and_writes_have_a_single_receipt() {
+    let db = Workspace::new();
+    let inspect = |name: &str, args: Value| {
+        db.run(json!({"op":"inspect","api":"responses","response":{
+        "status":"completed","output":[{"type":"function_call","call_id":"x","name":name,"arguments":args.to_string()}]}}))
+    };
+    for name in [
+        ".env",
+        "../a.txt",
+        "sub/a.txt",
+        "file:a.txt",
+        "a\\b.txt",
+        "a\u{202e}.txt",
+        "a.pdf",
+        "b.txt ",
+    ] {
+        assert!(
+            inspect("create_text_file", json!({"name":name,"content":"文字"}))["error"].is_string()
+        );
+    }
+    assert!(inspect(
+        "ask_user",
+        json!({"question":"类型？","options":["一"," 一 "]})
+    )["error"]
+        .is_string());
+    assert!(inspect("list_files", json!({"path":"/"}))["error"].is_string());
+    assert!(
+        inspect("read_text_file", json!({"name":"a.txt","approved":true}))["error"].is_string()
+    );
+    assert!(inspect(
+        "create_text_file",
+        json!({"name":"a.txt","content":"x".repeat(32769)})
+    )["error"]
+        .is_string());
+    assert_eq!(
+        inspect(
+            "create_text_file",
+            json!({"name":"日记.txt","content":"好"})
+        )["args"]["content"],
+        "好"
+    );
+    db.run(json!({"op":"start","grant":"once","agent":true,"goal":"新建文件","model":"example"}));
+    let ack = json!({"op":"file_result","id":1,"name":"日记.txt","status":"created"});
+    assert!(db.run(ack.clone())["tasks"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("日记.txt"));
+    assert!(db.run(ack)["error"].is_string());
+}
+
+#[test]
+fn streamed_agent_keeps_arguments_private_and_orders_activity() {
+    let db = Workspace::new();
+    let start = db
+        .run(json!({"op":"start","agent":true,"model":"example","goal":"读取文件","grant":"once"}));
+    assert_eq!(start["request"]["stream"], true);
+    let mut state = Value::Null;
+    let chunks = [
+        json!({"content":"我先查看。","reasoning_content":"不可见"}),
+        json!({"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read_text_file","arguments":"{\"name\":\""}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":"笔记.txt\"}"}}]}),
+    ];
+    for (i, delta) in chunks.into_iter().enumerate() {
+        let choice =
+            json!({"delta":delta,"finish_reason":if i==2{json!("tool_calls")}else{Value::Null}});
+        let reply = db.run(
+            json!({"op":"agent_frame","api":"chat","state":state,"seq":i+1,
+            "frame":format!("data: {}",json!({"choices":[choice]}))}),
+        );
+        assert_eq!(reply["delta"], if i == 0 { "我先查看。" } else { "" });
+        assert!(reply["response"].is_null());
+        assert!(!reply.to_string().contains("不可见"));
+        state = reply["state"].clone();
+    }
+    let end = json!({"op":"agent_frame","api":"chat","seq":4,"state":state,"frame":"data: [DONE]"});
+    let step = db.run(json!({"op":"inspect","api":"chat","response":db.run(end)["response"]}));
+    assert_eq!(step["args"]["name"], "笔记.txt");
+    assert_eq!(step["callId"], "r1");
+    let progress =
+        json!({"op":"progress","id":1,"index":0,"text":"我先查看。","label":"已完成 · 读取文件"});
+    assert_eq!(db.run(progress.clone())["recorded"], true);
+    assert!(db.run(progress.clone())["error"].is_string());
+    let final_text =
+        json!({"choices":[{"finish_reason":"stop","message":{"content":"这里是结果。"}}]});
+    db.run(json!({"op":"complete","id":1,"response":final_text}));
+    assert!(db.run(progress)["error"].is_string());
+    assert_eq!(
+        db.run(json!({"op":"list"}))["tasks"][0]["activity"][0]["text"],
+        "我先查看。"
+    );
+    let next=db.run(json!({"op":"start","agent":true,"thread":1,"model":"example","grant":"once","goal":"继续"}));
+    assert!(!next["request"].to_string().contains("我先查看"));
+}
+
+#[test]
+fn work_stream_rejects_missing_frames_and_hides_responses_arguments() {
+    let db = Workspace::new();
+    let frame = |seq, kind: &str| {
+        db.run(json!({"op":"agent_frame","api":"responses","seq":seq,
+        "frame":format!("event: {kind}\ndata: {}",json!({"type":kind,"delta":"正文"}))}))
+    };
+    assert_eq!(frame(1, "response.output_text.delta")["delta"], "正文");
+    assert_eq!(
+        frame(1, "response.function_call_arguments.delta")["delta"],
+        ""
+    );
+    assert!(frame(2, "response.output_text.delta")["error"].is_string());
+    assert!(frame(1, "response.failed")["error"].is_string());
+    assert!(
+        db.run(json!({"op":"agent_frame","api":"chat","seq":1,"frame":"data: [DONE]"}))["error"]
+            .is_string()
+    );
 }

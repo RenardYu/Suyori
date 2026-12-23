@@ -79,7 +79,7 @@ extension ModelCatalogTests {
     }
 
     @MainActor
-    func testTapSendsOnceAndWorkStillRequiresReview() async throws {
+    func testTapSendsOnceAndWorkFinishesWithoutReview() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         var calls = 0
@@ -90,10 +90,9 @@ extension ModelCatalogTests {
             if request["tools"] == nil {
                 return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"测试回复"}}]}"#.utf8)
             }
-            let args = #"{"title":"出行","items":["订票"]}"#
-            let call: [String: Any] = ["type":"function", "function":["name":"save_checklist", "arguments":args]]
-            let choice: [String: Any] = ["finish_reason":"tool_calls", "message":["tool_calls":[call]]]
-            return try JSONSerialization.data(withJSONObject: ["choices":[choice]])
+            XCTAssertEqual(request["tool_choice"] as? String, "auto")
+            XCTAssertFalse(String(describing: request["tools"]).contains("save_checklist"))
+            return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"回答结束"}}]}"#.utf8)
         }
         guard store.configured.isEmpty, store.mode == .standard,
               UserDefaults.standard.string(forKey: Provider.openai.modelPreference) == nil else {
@@ -108,11 +107,11 @@ extension ModelCatalogTests {
             for _ in 0..<200 where store.waiting || store.busy {
                 try await Task.sleep(for: .milliseconds(10))
             }
-            XCTAssertEqual(store.tasks.first?.status, kind == .chat ? "saved" : "review")
+            XCTAssertEqual(store.tasks.first?.status, "saved")
             XCTAssertTrue(store.input.isEmpty)
         }
         XCTAssertEqual(calls, 2)
-        XCTAssertEqual(store.active?.status, "review")
+        XCTAssertNil(store.active)
     }
 
     func testSSEBoundaries() async throws {
@@ -220,5 +219,85 @@ extension ModelCatalogTests {
         await reopened.clearHistory()
         XCTAssertNil(reopened.current)
         XCTAssertTrue(reopened.tasks.isEmpty)
+    }
+}
+
+extension ModelCatalogTests {
+    @MainActor
+    func testQuestionAndFileDenialContinueSameThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var calls = 0
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, body, _ in
+            calls += 1
+            let request = String(decoding: try XCTUnwrap(body), as: UTF8.self)
+            if calls == 3 {
+                XCTAssertTrue(request.contains("permission_denied"))
+                return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"未授权"}}]}"#.utf8)
+            }
+            if calls == 2 { XCTAssertTrue(request.contains("哪个文件")); XCTAssertTrue(request.contains("笔记.txt")) }
+            let name = calls == 1 ? "ask_user" : "read_text_file"
+            let args = calls == 1 ? #"{"question":"哪个文件？","options":["甲.txt","乙.txt"]}"# : #"{"name":"笔记.txt"}"#
+            let call: [String: Any] = ["id":"x", "type":"function", "function":["name":name, "arguments":args]]
+            let choice: [String: Any] = ["finish_reason":"tool_calls", "message":["tool_calls":[call]]]
+            return try JSONSerialization.data(withJSONObject: ["choices":[choice]])
+        }
+        guard store.configured.isEmpty, store.mode == .standard,
+              UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else { throw XCTSkip("已有配置") }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.input = "帮我查看文件"
+        await store.send()
+        for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let thread = try XCTUnwrap(store.current)
+        XCTAssertEqual(store.tasks.first?.options, ["甲.txt","乙.txt"])
+        XCTAssertNil(store.active)
+        store.input = "笔记.txt"
+        await store.send()
+        for _ in 0..<200 where store.prompt == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let prompt = try XCTUnwrap(store.prompt)
+        XCTAssertEqual(prompt.name, "笔记.txt")
+        store.resolve(prompt, allow: false)
+        for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.current, thread)
+        XCTAssertEqual(store.tasks.count, 1)
+        XCTAssertEqual(store.tasks.first?.text, "未授权")
+        XCTAssertEqual(calls, 3)
+    }
+}
+
+extension ModelCatalogTests {
+    @MainActor
+    func testStreamingWorkPlaysInOrderAndFinishesWithoutFlash() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let content = String(repeating: "很长的一段话🌈", count: 80)
+        let store = Workspace(engine: Engine(directory: directory)) { _, _, _, onFrame in
+            let frame = try XCTUnwrap(onFrame)
+            let start = try await frame(1, #"data: {"choices":[{"delta":{"content":"开始","reasoning_content":"隐藏"}}]}"#)
+            XCTAssertFalse(start)
+            try await Task.sleep(for: .milliseconds(200))
+            let delta = #"data: {"choices":[{"delta":{"content":"\#(content)"},"finish_reason":"stop"}]}"#
+            let second = try await frame(2, delta)
+            XCTAssertFalse(second)
+            let end = try await frame(3, "data: [DONE]")
+            XCTAssertTrue(end)
+            return Data()
+        }
+        guard store.configured.isEmpty, store.mode == .standard,
+              UserDefaults.standard.string(forKey: Provider.deepseek.modelPreference) == nil else { throw XCTSkip("已有配置") }
+        XCTAssertTrue(store.save(UUID().uuidString, model: "example", for: .deepseek))
+        defer { _ = store.remove(.deepseek) }
+        store.input = "测试工作回复"
+        await store.send()
+        for _ in 0..<100 where store.preview.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(store.preview, "开始")
+        XCTAssertTrue(store.waiting)
+        for _ in 0..<200 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(store.preview.count < content.count)
+        XCTAssertEqual(store.tasks.first?.text, "开始" + content)
+        for _ in 0..<160 where store.playing != nil { try await Task.sleep(for: .milliseconds(12)) }
+        XCTAssertNil(store.playing)
+        XCTAssertEqual(store.preview, "开始" + content)
     }
 }

@@ -1,33 +1,23 @@
 import XCTest
 
 final class Flow: XCTestCase {
-    func testReviewSurvivesRestart() throws {
+    func testFileBrowserAndModelSelection() throws {
         let app = XCUIApplication()
         app.launch()
-        XCTAssertTrue(app.buttons["examples"].waitForExistence(timeout: 10))
-        // 只在离线、无待办的设备上运行，避免误用已有模型和用户草稿。
-        guard app.buttons["models"].label.contains("选择模型"),
-              !app.buttons["approve"].exists, !app.buttons["cancel"].exists else {
-            throw XCTSkip("请使用独立的离线测试设备")
-        }
-        app.buttons["examples"].tap()
-        app.buttons["周末出行"].tap()
+        XCTAssertTrue(app.buttons["files"].waitForExistence(timeout: 10))
+        app.buttons["files"].tap()
+        XCTAssertTrue(app.buttons["选择文件夹"].waitForExistence(timeout: 5))
+        app.buttons["完成"].tap()
+        XCTAssertTrue(app.buttons["models"].waitForExistence(timeout: 5))
+        guard app.buttons["models"].label.contains("选择模型") else { throw XCTSkip("设备已有配置") }
+        app.textFields["goal"].tap()
+        app.textFields["goal"].typeText("test")
         app.buttons["start"].tap()
-        XCTAssertTrue(app.buttons["approve"].waitForExistence(timeout: 5))
-        app.terminate()
-        app.launch()
-        XCTAssertTrue(app.buttons["approve"].waitForExistence(timeout: 5))
-        app.buttons["approve"].tap()
-        app.buttons["drawer"].tap()
-        XCTAssertTrue(app.buttons["job-saved"].firstMatch.waitForExistence(timeout: 5))
-        app.buttons["job-saved"].firstMatch.tap()
-        app.buttons["基于清单继续修改"].tap()
-        XCTAssertTrue(app.buttons["start"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["choose-openai"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["offline"].exists)
+        app.buttons["完成"].tap()
+        XCTAssertFalse(app.buttons["approve"].exists)
         XCTAssertTrue(app.buttons["start"].isEnabled)
-        app.buttons["start"].tap()
-        app.buttons["cancel"].tap()
-        app.buttons["drawer"].tap()
-        XCTAssertTrue(app.buttons["job-cancelled"].firstMatch.waitForExistence(timeout: 5))
     }
 }
 
@@ -70,7 +60,7 @@ extension Flow {
             app.buttons["移除"].tap()
             XCTAssertTrue(models.waitForExistence(timeout: 5))
         }
-        XCTAssertTrue(app.buttons["examples"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["files"].waitForExistence(timeout: 3))
     }
 }
 

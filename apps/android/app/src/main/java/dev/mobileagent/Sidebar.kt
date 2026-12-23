@@ -92,7 +92,7 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                         Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(label)
                             Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 17.sp, color = ink)
-                            Text(if (panel == Panel.MODELS) store.effective?.label ?: "离线整理" else store.mode.label, color = quiet, fontSize = 13.sp)
+                            Text(if (panel == Panel.MODELS) store.effective?.label ?: "选择模型" else store.mode.label, color = quiet, fontSize = 13.sp)
                         }
                     }
                     item { HorizontalDivider(Modifier.padding(vertical = 18.dp), color = mist) }
@@ -144,7 +144,7 @@ internal fun AccessSheet(store: Workspace, close: () -> Unit) {
                 Text("显示系统分享入口", Modifier.weight(1f))
                 Switch(checked = store.sharing, onCheckedChange = store::allowSharing)
             }
-            Text("聊天记录和清单草稿保存在本机。分享时由你选择接收方。", Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
+            Text("对话保存在本机。分享时由你选择接收方。", Modifier.padding(12.dp), color = quiet, fontSize = 13.sp)
             Button(close, Modifier.fillMaxWidth().padding(12.dp)) { Text("完成") }
         }
     }

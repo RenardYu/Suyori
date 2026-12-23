@@ -9,13 +9,16 @@ object Core {
     external fun call(path: String, input: String): String?
 }
 
+data class ActivityLine(val text: String, val label: String)
+
 data class Record(val id: Long, val status: String, val goal: String, val model: String, val text: String, val failure: String,
-                  val kind: String, val thread: Long, val title: String, val provider: String?, val photoCount: Boolean = false) {
+                  val kind: String, val thread: Long, val title: String, val provider: String?, val photoCount: Boolean = false,
+                  val options: List<String> = emptyList(), val activity: List<ActivityLine> = emptyList()) {
     val active get() = status == "review" || status == "planning"
-    val label get() = if (photoCount) "已统计" else when (status) {
+    val label get() = if (photoCount) "已统计" else if (options.isNotEmpty()) "需要补充" else when (status) {
         "review" -> "等待确认"
-        "planning" -> if (kind == "chat") "回复中" else "规划中"
-        "saved" -> if (kind == "chat" || !text.startsWith("# ")) "已回复" else "已保存"
+        "planning" -> "回复中"
+        "saved" -> "已回复"
         "cancelled" -> if (text.isEmpty()) "已取消" else "旧稿"
         else -> "未完成"
     }
@@ -38,9 +41,20 @@ internal class Engine(private val path: String) {
             val row = rows.getJSONObject(i)
             Record(row.getLong("id"), row.getString("status"), row.getString("goal"),
                 row.getString("model"), row.getString("text"), (row.opt("failure") as? String).orEmpty(),
-                row.getString("kind"), row.getLong("thread"), row.getString("title"), row.opt("provider") as? String, row.optBoolean("photoCount"))
+                row.getString("kind"), row.getLong("thread"), row.getString("title"), row.opt("provider") as? String, row.optBoolean("photoCount"),
+                row.getJSONArray("options").let { values -> List(values.length()) { values.getString(it) } },
+                row.getJSONArray("activity").let { values -> List(values.length()) {
+                    val line = values.getJSONObject(it)
+                    ActivityLine(line.getString("text"), line.getString("label"))
+                } })
         }
         return Snapshot(tasks, snapshot.optJSONObject("request"), snapshot.optString("api"), null)
+    }
+
+    suspend fun progress(id: Long, index: Int, line: ActivityLine) {
+        val command = JSONObject().put("v", 1).put("op", "progress").put("id", id)
+            .put("index", index).put("text", line.text).put("label", line.label)
+        check(invoke(command).getBoolean("recorded"))
     }
 
     suspend fun receive(id: Long, seq: Int, frame: String): StreamEvent {

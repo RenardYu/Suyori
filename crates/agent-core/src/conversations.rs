@@ -8,6 +8,8 @@ fn record(r: &Row<'_>) -> rusqlite::Result<Value> {
         "model": r.get::<_,String>("model")?, "status": r.get::<_,String>("status")?,
         "text": r.get::<_,String>("body")?, "created": r.get::<_,i64>("created_at")?,
         "failure": r.get::<_,Option<String>>("failure")?, "kind": r.get::<_,String>("kind")?,
+        "activity": r.get::<_,Option<String>>("activity")?.and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok()).unwrap_or_default(),
+        "options": r.get::<_,Option<String>>("options")?.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default(),
         "photoCount": r.get::<_,bool>("photo_count")?,
         "provider": r.get::<_,Option<String>>("provider")?
     }))
@@ -20,7 +22,7 @@ pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
            SELECT conversation AS thread, max(id) AS last_id
            FROM tasks GROUP BY conversation ORDER BY last_id DESC LIMIT 30
          )
-         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,t.provider,t.photo_count,
+         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,t.provider,t.photo_count,t.options,t.activity,
                 coalesce(t.draft,t.artifact,t.preview,'') AS body, recent.thread, root.goal AS title
          FROM recent JOIN tasks t ON t.id=recent.last_id JOIN tasks root ON root.id=recent.thread
          ORDER BY t.id DESC",
@@ -32,7 +34,7 @@ pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
 // 历史展示与模型上下文分开分页，失败和取消仍可在本机查看。
 pub fn earlier(tx: &Transaction<'_>, thread: i64, before: i64) -> rusqlite::Result<Vec<Value>> {
     let mut query = tx.prepare(
-        "SELECT id,goal,model,status,created_at,failure,kind,provider,photo_count,
+        "SELECT id,goal,model,status,created_at,failure,kind,provider,photo_count,options,activity,
                 coalesce(artifact,preview,'') AS body, conversation AS thread, goal AS title
          FROM tasks WHERE conversation=? AND id<?
          ORDER BY id DESC LIMIT 30",
@@ -87,7 +89,7 @@ pub fn context(
         return Ok(None);
     }
     let mut query = tx.prepare(
-        "SELECT goal,coalesce(artifact,draft) FROM tasks WHERE conversation=? AND model<>''
+        "SELECT goal,coalesce(artifact,draft) || coalesce(char(10) || options,'') FROM tasks WHERE conversation=? AND model<>''
          AND photo_count=0 AND status IN ('saved','review') ORDER BY id DESC LIMIT 12",
     )?;
     let mut rows = query.query([thread])?;

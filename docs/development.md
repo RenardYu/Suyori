@@ -11,7 +11,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ./scripts/check.sh ios
 ```
 
-界面测试会创建离线样例、操作权限和测试配置，建议用独立模拟器。测试使用随机临时凭据。iOS 通过注入模拟网络响应验证发送次数和清单审阅，Android 使用临时数据库和 JNI 验证消息请求。流式回放使用本地构造的帧，不访问真实服务。
+界面测试会打开文件面板、操作权限和测试配置，建议用独立模拟器。测试使用随机临时凭据。iOS 通过注入模拟网络响应验证流式输出、追问和文件授权拒绝，Android 使用临时数据库和 JNI 验证消息请求。流式回放使用本地构造的帧，不访问真实服务。
 
 Intel 模拟器使用 x86_64-apple-ios。测试脚本优先使用已启动的 iPhone 模拟器，可用 IOS_SIMULATOR_ID 指定测试设备。若 Xcode 已有运行时但设备显示 unavailable，可用 `xcrun simctl runtime list` 检查镜像，必要时执行 `xcrun simctl runtime scan-and-mount` 重新挂载。
 
@@ -26,6 +26,14 @@ rustup target add aarch64-linux-android x86_64-linux-android
 ```
 
 本地 SDK 由 ANDROID_HOME 指定。调试产物在 `apps/android/app/build/outputs/` 下。Gradle 预构建阶段生成两种 ABI 的 JNI 动态库，并按 [Android 内存页兼容指南](https://developer.android.com/guide/practices/page-sizes) 设置 16 KiB 对齐。
+
+### 文件测试
+
+常规 Android 测试跳过交互式文件夹测试。要验证系统文件读写，在独立的 API 35 测试模拟器创建 Documents/Suyori11，放入包含 Suyori 字样的 UTF-8 文件 check.txt，安装调试 APK 和测试 APK 后执行以下命令。测试应用启动后，在 60 秒内点「＋」，选择这个测试目录并授予系统权限。测试在其中新建唯一命名的 TXT 文件，确认同名写入被拒绝，再回读原始文本。
+
+```bash
+adb shell am instrument -w -e folderTest Suyori11 dev.suyori.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 ### Android 版本检测与发布约定
 
