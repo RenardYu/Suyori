@@ -13,6 +13,9 @@ import java.time.ZoneId
 internal sealed class SearchHits(val size: Int, val partial: Boolean) {
     class Photos(val items: List<PhotoItem>, val period: PhotoPeriod, val limited: Boolean, val more: Boolean) :
         SearchHits(items.size, limited || more)
+    // AI 按 query_media ID 选出的照片。missing 为已不存在或无权访问的数量。
+    class Picked(val items: List<PhotoItem>, val reason: String, val missing: Int, val zone: ZoneId) :
+        SearchHits(items.size, missing > 0)
 }
 
 internal data class PhotoPeriod(val start: LocalDate, val end: LocalDate, val zone: ZoneId) {
@@ -59,6 +62,43 @@ internal object PhotoLibrary {
         val current = find(context, hits.period)
         if (!current.items.containsAll(chosen) || current.limited != hits.limited) return null
         return MediaStore.createTrashRequest(context.contentResolver, chosen.map { it.uri }, true).intentSender
+    }
+
+    // 按媒体库 ID 取回 AI 选中的照片，保持模型给出的顺序；不存在或无权访问的 ID 计入 missing。
+    fun byIds(context: Context, ids: List<Long>, reason: String): SearchHits.Picked {
+        if (!PhotoCount.available(context)) throw SecurityException()
+        val fields = mutableListOf(MediaStore.Images.Media._ID, added, MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.SIZE)
+        if (Build.VERSION.SDK_INT >= 30) fields.add(MediaStore.Images.Media.GENERATION_MODIFIED)
+        val found = HashMap<Long, PhotoItem>()
+        val args = ids.map(Long::toString).toTypedArray()
+        context.contentResolver.query(collection, fields.toTypedArray(),
+            "_id IN (" + ids.joinToString(",") { "?" } + ")", args, null)?.use {
+            while (it.moveToNext()) {
+                val id = it.getLong(0)
+                found[id] = PhotoItem(ContentUris.withAppendedId(collection, id), it.getLong(1), it.getLong(2),
+                    it.getLong(3), if (fields.size > 4) it.getLong(4) else 0)
+            }
+        }
+        val items = ids.mapNotNull { found[it] }
+        return SearchHits.Picked(items, reason, ids.size - items.size, ZoneId.systemDefault())
+    }
+
+    // 只把用户在卡片上确认过、且期间未被改动的照片交给系统回收站。
+    fun trashPicked(context: Context, chosen: List<PhotoItem>): android.content.IntentSender? {
+        if (Build.VERSION.SDK_INT < 30 || chosen.isEmpty()) return null
+        val ids = chosen.map { ContentUris.parseId(it.uri) }
+        val current = byIds(context, ids, "")
+        if (current.items != chosen) return null
+        return MediaStore.createTrashRequest(context.contentResolver, chosen.map { it.uri }, true).intentSender
+    }
+
+    fun verifyGone(context: Context, chosen: List<PhotoItem>): Boolean {
+        if (!PhotoCount.available(context)) return false
+        val ids = chosen.map { ContentUris.parseId(it.uri).toString() }.toTypedArray()
+        val cursor = context.contentResolver.query(collection, arrayOf("_id"),
+            "_id IN (" + ids.joinToString(",") { "?" } + ")", ids, null)
+        return cursor?.use { !it.moveToFirst() } == true
     }
 
     fun verify(context: Context, hits: SearchHits.Photos, chosen: List<PhotoItem>): Boolean {

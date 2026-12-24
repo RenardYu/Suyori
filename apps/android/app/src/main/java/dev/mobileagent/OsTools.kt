@@ -280,6 +280,7 @@ internal object OsTools {
             proj.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
             proj.add(MediaStore.MediaColumns.RELATIVE_PATH)
         }
+        proj.add(MediaStore.MediaColumns._ID)
         val selParts = mutableListOf<String>()
         val selArgs = mutableListOf<String>()
         if (days > 0) {
@@ -309,6 +310,8 @@ internal object OsTools {
                     .put("name", c.getString(0).orEmpty())
                     .put("size", c.getLong(1))
                     .put("modified", Instant.ofEpochSecond(c.getLong(2)).atZone(zone).format(dateTimeFmt))
+                // 媒体库 ID 供 trash_media 精确指定要删除的照片。
+                if (kind != "audio") obj.put("id", c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)))
                 if (Build.VERSION.SDK_INT >= 29) {
                     obj.put("album", c.getString(3).orEmpty())
                     obj.put("path", c.getString(4).orEmpty().trimEnd('/') + "/" + c.getString(0).orEmpty())
@@ -360,13 +363,42 @@ internal object OsTools {
         return JSONObject().put("count", arr.length()).put("apps", arr)
     }
 
-    fun openApp(context: Context, packageName: String): JSONObject {
-        val launch = context.packageManager.getLaunchIntentForPackage(packageName)
-            ?: return JSONObject().put("error", "not_found")
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching {
-            context.startActivity(launch)
-            JSONObject().put("status", "launched").put("package", packageName)
-        }.getOrElse { JSONObject().put("error", "unavailable") }
+    private fun normalizeLabel(s: String) = s.lowercase().filterNot { it.isWhitespace() || it == '·' || it == '-' }
+
+    // 按包名或显示名启动应用：先用 Rust 解析出的包名，再按已安装应用标签精确/包含匹配。
+    fun openApp(context: Context, app: String, packageName: String): JSONObject {
+        val pm = context.packageManager
+        fun launch(pkg: String, label: String): JSONObject? {
+            val intent = pm.getLaunchIntentForPackage(pkg) ?: return null
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return runCatching {
+                context.startActivity(intent)
+                JSONObject().put("status", "launched").put("app", label).put("package", pkg)
+            }.getOrElse { JSONObject().put("error", "unavailable").put("package", pkg) }
+        }
+        if (packageName.isNotEmpty()) launch(packageName, app)?.let { return it }
+        val key = normalizeLabel(app)
+        if (key.isEmpty()) return JSONObject().put("error", "not_installed").put("app", app)
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val installed = pm.queryIntentActivities(launcher, 0).mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+            pkg to ri.loadLabel(pm)?.toString().orEmpty()
+        }.distinctBy { it.first }
+        val exact = installed.filter { normalizeLabel(it.second) == key || it.first.lowercase() == key }
+        val fuzzy = exact.ifEmpty {
+            installed.filter { (pkg, label) ->
+                val l = normalizeLabel(label)
+                (l.length >= 2 && (l.contains(key) || key.contains(l))) || pkg.lowercase().contains(key)
+            }
+        }
+        return when (fuzzy.size) {
+            0 -> JSONObject().put("error", "not_installed").put("app", app)
+                .put("hint", "未找到该应用，可调用 list_apps 查看已安装应用。")
+            1 -> launch(fuzzy[0].first, fuzzy[0].second)
+                ?: JSONObject().put("error", "unavailable").put("package", fuzzy[0].first)
+            else -> JSONObject().put("error", "ambiguous").put("app", app).put("candidates", JSONArray().apply {
+                fuzzy.take(8).forEach { put(JSONObject().put("name", it.second).put("package", it.first)) }
+            })
+        }
     }
 }

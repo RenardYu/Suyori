@@ -35,7 +35,25 @@ jobs:
     needs: core
     steps:
       - uses: actions/checkout@v4
+      # 固定调试签名：所有构建共用同一证书，保证覆盖安装不出现签名冲突。
+      - name: Restore pinned debug keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "::warning::外部 PR 无法读取固定签名，产物仅用于检查，不可分发。"
+              exit 0
+            fi
+            echo "::error::缺少 ANDROID_DEBUG_KEYSTORE_B64，拒绝产出随机签名的 APK。"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+          echo "ANDROID_DEBUG_KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
       - run: ./scripts/docker.sh android
+      - name: Verify pinned APK signature
+        if: env.ANDROID_DEBUG_KEYSTORE != ''
+        run: ./scripts/verify-apk-signature.sh target/docker/android/app-debug.apk
       - name: Generate APK checksum
         working-directory: target/docker/android
         run: sha256sum app-debug.apk > SHA256SUMS

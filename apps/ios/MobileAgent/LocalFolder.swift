@@ -1085,7 +1085,8 @@ enum FileAction: String {
     }
     // 覆盖、编辑和删除在提示时留快照，执行前核对。
     var reviewed: Bool { self == .overwrite || self == .edit || self == .delete }
-    var alwaysConfirm: Bool { self == .overwrite || self == .edit || self == .delete || self == .batch || self == .open }
+    // 与 Rust 工具注册表 Approval::EveryTime 一致；打开文件按访问模式审批。
+    var alwaysConfirm: Bool { self == .overwrite || self == .edit || self == .delete || self == .batch }
     var verb: String {
         switch self {
         case .list: "查看"
@@ -1250,6 +1251,11 @@ extension FilePrompt {
                   to != path, !to.hasPrefix(path + "/") else { return nil }
             self.to = to
             allowed.insert("to"); required.insert("to")
+        case .open:
+            // Rust 可能附带首选应用提示；iOS 统一用 QuickLook 预览，仅校验后忽略。
+            allowed.formUnion(["app", "package_name"])
+            if let app = args["app"], !(app is String) { return nil }
+            if let pkg = args["package_name"], !(pkg is String) { return nil }
         default: break
         }
         let actual = Set(args.keys)

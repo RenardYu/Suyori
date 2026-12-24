@@ -91,6 +91,20 @@ private val encryptedAudioExtensions = setOf(
     "qmcogg", "kgm", "kgma", "kwm", "ncm", "uc"
 )
 
+// 加密音乐的来源应用包名，与 Rust harness/tools/apps.rs 的映射保持一致。
+internal fun preferredPackageFor(name: String): String {
+    val lower = name.substringAfterLast('/').lowercase()
+    val ext = lower.substringAfterLast('.', "")
+    return when {
+        lower.contains(".mgg") || lower.contains(".mflac") || lower.contains(".qmc") ||
+            ext in setOf("tkm", "bkcmp3", "bkcflac", "mmp4") -> "com.tencent.qqmusic"
+        ext == "ncm" || lower.endsWith(".uc!") -> "com.netease.cloudmusic"
+        ext in setOf("kgm", "kgma", "vpr") -> "com.kugou.android"
+        ext == "kwm" -> "cn.kuwo.player"
+        else -> ""
+    }
+}
+
 internal fun isEncryptedAudioName(name: String): Boolean {
     val lower = name.lowercase()
     val ext = lower.substringAfterLast('.', "")
@@ -146,27 +160,47 @@ internal fun outcome(status: String, path: String, to: String? = null): JSONObje
     if (status in successes) JSONObject().put("status", status).put("path", path).also { if (to != null) it.put("to", to) }
     else JSONObject().put("error", status)
 
-// 检索召回增强：常见手机目录中英文同义词映射，支持按多关键词在文件名与相对路径上打分召回。
+// 检索召回增强：常见手机目录与文件类型的中英文同义词映射，支持按多关键词在文件名与相对路径上打分召回。
 private val folderAliases: Map<String, List<String>> = mapOf(
     "音乐" to listOf("music", "qqmusic", "netease", "cloudmusic", "kgmusic", "song", "audio"),
     "歌曲" to listOf("song", "music", "qqmusic", "netease", "audio"),
+    "歌" to listOf("song", "music"),
     "qq音乐" to listOf("qqmusic", "music/qqmusic"),
     "网易云" to listOf("netease", "cloudmusic"),
+    "网易云音乐" to listOf("netease", "cloudmusic"),
     "酷狗" to listOf("kgmusic", "kugou"),
     "微信" to listOf("wechat", "micromsg", "weixin"),
+    "qq" to listOf("tencent/qqfile_recv", "qqfile", "mobileqq"),
     "下载" to listOf("download", "downloads"),
-    "截图" to listOf("screenshot", "screenshots"),
+    "截图" to listOf("screenshot", "screenshots", "截屏"),
+    "截屏" to listOf("screenshot", "screenshots"),
     "照片" to listOf("dcim", "pictures", "camera", "photo"),
     "图片" to listOf("pictures", "dcim", "images", "screenshots"),
     "相册" to listOf("dcim", "pictures", "camera"),
+    "壁纸" to listOf("wallpaper", "wallpapers"),
     "视频" to listOf("movies", "video", "dcim"),
-    "文档" to listOf("documents", "docs", "download")
+    "录音" to listOf("recordings", "record", "sounds", "录音"),
+    "文档" to listOf("documents", "docs", "download"),
+    "表格" to listOf(".xlsx", ".xls", ".csv"),
+    "电子书" to listOf(".epub", ".mobi", ".azw3", "books"),
+    "安装包" to listOf(".apk"),
+    "压缩包" to listOf(".zip", ".rar", ".7z"),
+    "发票" to listOf("invoice", "发票"),
+    "简历" to listOf("resume", "cv", "简历")
 )
+
+// 统一全角半角与大小写，并去掉空格和常见分隔符，便于「someone like you」命中「Someone-Like_You」。
+private fun foldText(s: String): String =
+    java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC).lowercase()
+
+private fun compact(s: String): String = s.filterNot { it.isWhitespace() || it in "-_.·&()[]【】（）,，'\"" }
+
+private fun bigrams(s: String): Set<String> = if (s.length < 2) setOf(s) else s.windowed(2).toSet()
 
 private data class QueryMatcher(val raw: String, val tokens: List<List<String>>, val cutoffMillis: Long?) {
     companion object {
         fun build(query: String, modifiedWithinDays: Int): QueryMatcher {
-            val trimmed = query.trim().lowercase()
+            val trimmed = foldText(query.trim())
             val tokens = if (trimmed.isEmpty()) emptyList() else trimmed.split(Regex("\\s+")).map { token ->
                 val alts = mutableListOf(token)
                 folderAliases[token]?.let { alts.addAll(it) }
@@ -184,17 +218,31 @@ private data class QueryMatcher(val raw: String, val tokens: List<List<String>>,
             val ts = modified ?: 0L
             if (ts < cutoffMillis) return -1
         }
-        val lowerName = name.lowercase()
-        val lowerPath = relativePath.lowercase()
+        val lowerName = foldText(name)
+        val lowerPath = foldText(relativePath)
+        val compactName = compact(lowerName)
+        val compactPath = compact(lowerPath)
         var score = 1
         if (tokens.isNotEmpty()) {
             for (alts in tokens) {
-                val nameHit = alts.any { lowerName.contains(it) }
-                val pathHit = !nameHit && alts.any { lowerPath.contains(it) }
-                if (!nameHit && !pathHit) return -1
-                score += if (nameHit) 30 else 12
+                val nameHit = alts.any { lowerName.contains(it) || (it.length > 1 && compactName.contains(compact(it))) }
+                val pathHit = !nameHit && alts.any { lowerPath.contains(it) || (it.length > 1 && compactPath.contains(compact(it))) }
+                score += when {
+                    nameHit -> 30
+                    pathHit -> 12
+                    else -> {
+                        // 模糊兜底：长关键词的字符二元组有 2/3 以上出现在文件名中（容忍错别字、漏字、顺序差异）。
+                        val key = compact(alts[0])
+                        if (key.length < 3) return -1
+                        val grams = bigrams(key)
+                        val nameGrams = bigrams(compactName)
+                        val coverage = grams.count { it in nameGrams }.toDouble() / grams.size
+                        if (coverage < 0.67) return -1
+                        6
+                    }
+                }
             }
-            if (lowerName == raw) score += 100
+            if (lowerName == raw || compactName == compact(raw)) score += 100
             else if (lowerName.startsWith(raw)) score += 60
         }
         // 新鲜度加分：近 7 天 +15，近 30 天 +8
@@ -373,21 +421,38 @@ private fun mimeOf(name: String): String {
     }
 }
 
-private fun launchViewer(context: Context, uri: Uri, name: String, path: String): JSONObject {
+// 打开文件：有首选应用（显式指定或加密音乐来源 App）时定向投递，投递失败再退回启动该应用或系统默认。
+private fun launchViewer(context: Context, uri: Uri, name: String, path: String, preferredPackage: String = ""): JSONObject {
     val mime = mimeOf(name)
-    val intent = Intent(Intent.ACTION_VIEW)
+    fun view() = Intent(Intent.ACTION_VIEW)
         .setDataAndType(uri, mime)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    return try {
-        context.startActivity(intent)
-        JSONObject().put("status", "opened").put("path", path).put("mime", mime)
-    } catch (_: ActivityNotFoundException) {
-        val res = JSONObject().put("error", "no_app").put("path", path).put("mime", mime)
-        if (isEncryptedAudioName(name)) {
-            res.put("encrypted_audio", true)
-                .put("hint", "该文件为音乐 App 加密下载格式，系统默认播放器无法解码，需在原音乐 App 内播放。")
+    val encrypted = isEncryptedAudioName(name)
+    val pm = context.packageManager
+    val installed = preferredPackage.isNotEmpty() && pm.getLaunchIntentForPackage(preferredPackage) != null
+    if (installed) {
+        try {
+            context.startActivity(view().setPackage(preferredPackage))
+            return JSONObject().put("status", "opened").put("path", path).put("mime", mime).put("package", preferredPackage)
+        } catch (_: ActivityNotFoundException) {
+            // 目标应用不接受外部文件（常见于加密下载格式），直接启动该应用让用户在应用内播放。
+        } catch (_: SecurityException) { }
+        val launch = pm.getLaunchIntentForPackage(preferredPackage)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch != null && runCatching { context.startActivity(launch) }.isSuccess) {
+            return JSONObject().put("status", "app_only").put("path", path).put("package", preferredPackage)
+                .put("hint", "已打开该应用，但它不接受直接传入文件。请在应用的「本地/下载」中找到这首歌播放。")
         }
-        res
+    }
+    if (encrypted && !installed) {
+        return JSONObject().put("error", "no_app").put("path", path).put("encrypted_audio", true)
+            .put("hint", "该文件为音乐 App 加密下载格式，需要安装来源音乐 App 才能播放，系统播放器无法解码。")
+    }
+    return try {
+        context.startActivity(view())
+        JSONObject().put("status", "opened").put("path", path).put("mime", mime)
+            .apply { if (preferredPackage.isNotEmpty()) put("preferred_app_missing", preferredPackage) }
+    } catch (_: ActivityNotFoundException) {
+        JSONObject().put("error", "no_app").put("path", path).put("mime", mime)
     }
 }
 
@@ -410,7 +475,7 @@ internal abstract class AgentRoot(val title: String) {
     abstract fun overwrite(snapshot: FileSnapshot, content: String): JSONObject
     abstract fun edit(snapshot: FileSnapshot, oldText: String, newText: String): JSONObject
     abstract fun delete(snapshot: FileSnapshot): JSONObject
-    abstract fun open(context: Context, path: String): JSONObject
+    abstract fun open(context: Context, path: String, preferredPackage: String = ""): JSONObject
     open suspend fun grep(path: String, pattern: String, useRegex: Boolean, caseSensitive: Boolean,
                           fileGlob: String, maxMatches: Int): JSONObject = throw FileError("unsupported")
     open fun readDocument(path: String, page: Int, maxChars: Int): JSONObject = throw FileError("unsupported")
@@ -491,7 +556,7 @@ internal abstract class AgentRoot(val title: String) {
                 delete(target)
             }
             is DeviceAction.BatchFileOps -> batchOps(context, action.scope, action.operations).first
-            is DeviceAction.OpenFile -> open(context, action.path)
+            is DeviceAction.OpenFile -> open(context, action.path, action.packageName)
         }
     }
 
@@ -866,7 +931,7 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         return outcome(if (exists(file)) "unverified" else "deleted", snapshot.path)
     }
 
-    override fun open(context: Context, path: String): JSONObject {
+    override fun open(context: Context, path: String, preferredPackage: String): JSONObject {
         val file = resolve(path)
         if (!regular(file)) throw FileError(if (directory(file)) "unsupported" else "not_found")
         val authority = "${context.packageName}.fileprovider"
@@ -881,7 +946,7 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         }
         val uri = try { FileProvider.getUriForFile(context, authority, shareable) }
             catch (_: Exception) { throw FileError("unsupported") }
-        return launchViewer(context, uri, file.name, path)
+        return launchViewer(context, uri, file.name, path, preferredPackage)
     }
 }
 
@@ -1134,10 +1199,10 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
         return outcome(if (removed && gone) "deleted" else "unverified", snapshot.path)
     }
 
-    override fun open(context: Context, path: String): JSONObject {
+    override fun open(context: Context, path: String, preferredPackage: String): JSONObject {
         val entry = locate(path).entry
         if (entry.directory) throw FileError("unsupported")
-        return launchViewer(context, entry.uri, entry.name, path)
+        return launchViewer(context, entry.uri, entry.name, path, preferredPackage)
     }
 }
 

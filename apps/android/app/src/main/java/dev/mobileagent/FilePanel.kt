@@ -157,8 +157,9 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
             color = quiet, fontSize = 13.sp)
         is DeviceAction.StorageBreakdown -> Text("在本机汇总分类占用、最大文件夹和前 ${action.topN} 个大文件并发送给 $model。",
             color = quiet, fontSize = 13.sp)
-        is DeviceAction.OpenFile -> Text("使用手机已安装的系统应用打开或播放此文件，不会把文件内容发给 $model。",
-            color = quiet, fontSize = 13.sp)
+        is DeviceAction.OpenFile -> Text(
+            (if (action.app.isNotEmpty()) "使用「${action.app}」" else "使用手机已安装的系统应用") +
+                "打开或播放此文件，不会把文件内容发给 $model。", color = quiet, fontSize = 13.sp)
         is DeviceAction.BatchFileOps -> {
             Text("将依次执行以下 ${action.operations.size} 项文件操作（支持完成后一键撤销）：", color = quiet, fontSize = 13.sp)
             val preview = action.operations.take(12).joinToString("\n") { op ->

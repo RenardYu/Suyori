@@ -141,45 +141,33 @@ fn detect_domain(text: &str) -> Domain {
     }
 }
 
-/// 判断用户当前消息是否明确指代上文延续（例如“换一首”、“下一页”、“它”、“按数量”等短回复）。
-fn has_continuation_cue(goal: &str) -> bool {
-    let trimmed = goal.trim();
-    // 极短答复（如回答 ask_user 选项、说“好”、“继续”、“第3个”）通常承接上一轮。
-    if trimmed.chars().count() <= 6 {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
+/// 极短答复（回答 ask_user 选项、“好”、“继续”、“第3个”）通常承接上一轮。
+fn is_short_reply(goal: &str) -> bool {
+    goal.trim().chars().count() <= 6
+}
+
+/// 明确回指上文的强线索。“还有”“这些”“全部”“帮我打开”等泛化词不算，
+/// 否则“还有今天有什么图片”会被误判为延续音乐话题。
+fn has_back_reference(goal: &str) -> bool {
+    let lower = goal.trim().to_lowercase();
     contains_any(
         &lower,
         &[
-            "继续",
             "刚才",
+            "刚刚",
             "上面",
             "前面",
             "上一",
-            "这个",
-            "那个",
-            "这些",
-            "那些",
+            "之前",
+            "上述",
             "它们",
-            "其中",
-            "换一",
-            "再来",
-            "还有",
-            "另外",
-            "展开",
-            "下一页",
-            "更多",
-            "全部",
-            "帮我打开",
             "打开它",
             "播放它",
             "删掉它",
             "移动它",
-            "改成",
-            "换成",
-            "再看",
-            "重新",
+            "继续",
+            "下一页",
+            "换一",
         ],
     )
 }
@@ -392,15 +380,25 @@ pub fn assemble(turns: &[StoredTurn], current_goal: &str, agent: bool) -> Assemb
         .map(|t| format!("{} {}", t.goal, t.reply))
         .collect::<Vec<_>>()
         .join("\n");
-    let recent_domain = detect_domain(&recent_concat);
-    let continuation = has_continuation_cue(current_goal);
+    let recent_domain = match turns
+        .last()
+        .map(|t| detect_domain(&format!("{} {}", t.goal, t.reply)))
+    {
+        // 优先看最近一轮；最近一轮混合时再参考最近三轮。
+        Some(d) if d != Domain::General => d,
+        _ => detect_domain(&recent_concat),
+    };
+    let short_reply = is_short_reply(current_goal);
+    let back_reference = has_back_reference(current_goal);
     let last_goal_overlap = turns
         .last()
         .map(|t| overlap_ratio(current_goal, &t.goal))
         .unwrap_or(0.0);
 
-    // 当用户无延续指代词，且当前明确领域与最近历史主导领域完全不同时，判定为话题切换。
-    let topic_shifted = !continuation
+    // 当前消息明确点名了另一个领域（如从音乐切到图片）即判定为话题切换；
+    // 只有极短答复或明确回指（“刚才那首”）才保留旧话题。
+    let topic_shifted = !short_reply
+        && !back_reference
         && current_domain != Domain::General
         && recent_domain != Domain::General
         && current_domain != recent_domain
@@ -533,4 +531,17 @@ pub fn compact_in_turn_messages(api: &str, request: &mut Value) -> usize {
         }
     }
     compacted_count
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn generic_words_do_not_mask_topic_shift() {
+        assert!(!has_back_reference("还有今天有什么图片"));
+        assert!(!has_back_reference("那今天的照片全部给我看看"));
+        assert!(has_back_reference("刚才那首歌帮我打开"));
+        assert_eq!(detect_domain("今天有什么图片"), Domain::Photo);
+    }
 }

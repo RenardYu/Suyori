@@ -13,6 +13,26 @@ import org.junit.Test
 class DeviceAgentTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
+    // 应用启动、加密音乐路由与 AI 选片删除的宿主解析须与 Rust 注册表契约一致。
+    @Test fun appsMusicRoutingAndAiTrashParse() {
+        val open = DeviceAction.parse("open_app", JSONObject().put("app", "QQ音乐").put("package_name", "com.tencent.qqmusic"))
+        assertEquals(DeviceAction.OpenApp("QQ音乐", "com.tencent.qqmusic"), open)
+        assertFalse(open.alwaysConfirm)
+        assertTrue(runCatching { DeviceAction.parse("open_app", JSONObject().put("app", "x").put("package_name", "bad pkg")) }.isFailure)
+        val file = DeviceAction.parse("open_file", JSONObject().put("scope", "device")
+            .put("path", "Music/qqmusic/song/a [mqms2].mgg2.flac").put("app", "QQ音乐").put("package_name", "com.tencent.qqmusic"))
+        assertEquals("com.tencent.qqmusic", (file as DeviceAction.OpenFile).packageName)
+        assertEquals("com.tencent.qqmusic", preferredPackageFor("Music/qqmusic/song/a [mqms2].mgg2.flac"))
+        assertEquals("com.netease.cloudmusic", preferredPackageFor("a.ncm"))
+        assertEquals("", preferredPackageFor("a.mp3"))
+        val trash = DeviceAction.parse("trash_media", JSONObject().put("ids", org.json.JSONArray(listOf(3, 1))).put("reason", "截图"))
+        assertEquals(DeviceAction.TrashMedia(listOf(3L, 1L), "截图"), trash)
+        assertTrue(trash.alwaysConfirm)
+        assertTrue(runCatching { DeviceAction.parse("trash_media", JSONObject().put("ids", org.json.JSONArray(listOf(1, 1)))) }.isFailure)
+        assertTrue(AccessMode.FULL.allows(DeviceAction.OpenApp("微信", "com.tencent.mm")))
+        assertFalse(AccessMode.ASK.allows(DeviceAction.OpenApp("微信", "com.tencent.mm")))
+    }
+
     @Test fun photoQuestionAndShortFollowUp() {
         val previous = Record(1,"saved","图片数量","","","", "work",1,"",null,true)
         assertTrue(PhotoCount.matches("你可以整理一下看看我最近一周有多少张图片吗", null))

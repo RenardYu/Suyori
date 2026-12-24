@@ -40,6 +40,15 @@ pub fn bound_receipt(mut receipt: Value, budget: usize) -> (String, bool) {
                 let returned = obj[key].as_array().map_or(0, Vec::len);
                 obj.insert("receipt_truncated".into(), json!(true));
                 obj.insert("returned".into(), json!(returned));
+                // 分页结果被裁剪后必须同步续页游标，否则模型会跳过被裁掉的条目。
+                if let Some(offset) = obj.get("offset").and_then(Value::as_u64) {
+                    obj.insert("next_offset".into(), json!(offset + returned as u64));
+                    obj.insert("has_more".into(), json!(true));
+                    obj.insert(
+                        "hint".into(),
+                        json!("Result was trimmed to fit context. Call again with offset=next_offset and a smaller limit to see the rest."),
+                    );
+                }
             }
             let out = receipt.to_string();
             if out.len() <= budget {

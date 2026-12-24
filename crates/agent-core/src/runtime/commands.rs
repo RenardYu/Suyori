@@ -638,6 +638,18 @@ pub fn dispatch(path: &str, input: &str) -> String {
                 Err(msg) => error(msg),
             };
         }
+        Some("tool_catalog") => {
+            // 宿主读取注册表元数据（副作用、并发、Plan Mode、确认级别），与模型可见工具保持一致。
+            let platform = match data.get("platform").and_then(Value::as_str) {
+                Some("ios") => crate::protocol::provider::Platform::Ios,
+                _ => crate::protocol::provider::Platform::Android,
+            };
+            let gui = data
+                .get("gui_agent_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return harness::tools::registry::describe(platform, gui).to_string();
+        }
         Some("check_gui_screen") => {
             let pkg = data.get("package").and_then(Value::as_str).unwrap_or("");
             let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");

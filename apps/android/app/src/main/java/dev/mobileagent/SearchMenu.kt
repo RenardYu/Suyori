@@ -46,15 +46,22 @@ internal fun SearchMenu(store: Workspace, prompt: ToolPrompt, action: DeviceActi
         return
     }
     when (val hits = prompt.hits) {
-        is SearchHits.Photos -> PhotoResults(prompt, hits)
+        is SearchHits.Photos -> PhotoResults(prompt, hits.items, hits.period.zone,
+            hits.period.label + " · " + hits.size + " 张",
+            "按加入相册时间" + (if (hits.limited) " · 仅获授权的照片" else "") +
+                (if (hits.more) " · 最多显示最新 100 张" else ""), aiPicked = false)
+        is SearchHits.Picked -> PhotoResults(prompt, hits.items, hits.zone,
+            "AI 选出 " + hits.size + " 张照片",
+            hits.reason.ifEmpty { "按你的要求挑选" } +
+                (if (hits.missing > 0) " · ${hits.missing} 张已不存在或无权访问" else ""), aiPicked = true)
         null -> {
-            val photos = action is DeviceAction.FindPhotos
+            val ai = action is DeviceAction.TrashMedia
             val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                 prompt.permissionDenied = !PhotoCount.available(context)
                 prompt.answer.complete(!prompt.permissionDenied)
             }
             fun allow() {
-                if (photos && !PhotoCount.available(context)) {
+                if (!PhotoCount.available(context)) {
                     if (prompt.launched) return
                     prompt.launched = true
                     try { permission.launch(PhotoCount.permissions) }
@@ -67,27 +74,41 @@ internal fun SearchMenu(store: Workspace, prompt: ToolPrompt, action: DeviceActi
                 return
             }
             Text("允许" + action.label + "？", fontWeight = FontWeight.SemiBold)
-            Text("按加入相册的日期 · " + prompt.period?.label, color = quiet, fontSize = 14.sp)
+            Text(if (ai) "AI 已按条件选好，下一步会展示缩略图让你确认。" else "按加入相册的日期 · " + prompt.period?.label,
+                color = quiet, fontSize = 14.sp)
             Text("照片只在本机显示，删除前会再问你。", color = quiet, fontSize = 13.sp)
             Row {
-                Button({ allow() }) { Text("允许查找") }
+                Button({ allow() }) { Text(if (ai) "查看 AI 选择" else "允许查找") }
                 TextButton({ prompt.answer.complete(false) }) { Text("不查找") }
             }
         }
     }
 }
 
+// 照片确认卡：手动模式从空选开始；AI 模式预先全选，用户可直接确认，也可切到「我自己挑」重新勾选。
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoResults(prompt: ToolPrompt, hits: SearchHits.Photos) {
-    var selected by remember { mutableStateOf(emptySet<Int>()) }
+private fun PhotoResults(prompt: ToolPrompt, items: List<PhotoItem>, zone: java.time.ZoneId,
+                         title: String, subtitle: String, aiPicked: Boolean) {
+    var manual by remember { mutableStateOf(!aiPicked) }
+    var selected by remember { mutableStateOf(if (aiPicked) items.indices.toSet() else emptySet()) }
+    val context = LocalContext.current
     val supported = Build.VERSION.SDK_INT >= 30
-    Text(hits.period.label + " · " + hits.size + " 张", fontWeight = FontWeight.SemiBold)
-    Text("按加入相册时间" + (if (hits.limited) " · 仅获授权的照片" else "") +
-        (if (hits.more) " · 最多显示最新 100 张" else ""), fontSize = 13.sp, color = quiet)
-    val resolver = LocalContext.current.contentResolver
-    LazyVerticalGrid(GridCells.Fixed(4), modifier = Modifier.fillMaxWidth().heightIn(max = 155.dp),
+    Text(title, fontWeight = FontWeight.SemiBold)
+    Text(subtitle, fontSize = 13.sp, color = quiet)
+    if (aiPicked && supported) {
+        // 两种模式的菜单：交给 AI 一键删除，或自己勾选。
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !manual, onClick = { manual = false; selected = items.indices.toSet() },
+                label = { Text("AI 帮我删") })
+            FilterChip(selected = manual, onClick = { manual = true; selected = emptySet() },
+                label = { Text("我自己挑") })
+        }
+    }
+    val resolver = context.contentResolver
+    LazyVerticalGrid(GridCells.Fixed(4), modifier = Modifier.fillMaxWidth().heightIn(max = 236.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        itemsIndexed(hits.items) { i, item ->
+        itemsIndexed(items) { i, item ->
             val thumbnail by produceState<android.graphics.Bitmap?>(null, item.uri) {
                 value = withContext(Dispatchers.IO) {
                     runCatching {
@@ -101,11 +122,14 @@ private fun PhotoResults(prompt: ToolPrompt, hits: SearchHits.Photos) {
                 }
             }
             Box(Modifier.aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(mist)
-                .clickable(enabled = supported) { selected = if (i in selected) selected - i else selected + i }) {
+                .clickable(enabled = supported) {
+                    manual = true
+                    selected = if (i in selected) selected - i else selected + i
+                }) {
                 val bitmap = thumbnail
                 if (bitmap != null) Image(bitmap.asImageBitmap(), "照片 " + (i + 1),
                     Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                else Text(java.time.Instant.ofEpochSecond(item.added).atZone(hits.period.zone).toLocalTime()
+                else Text(java.time.Instant.ofEpochSecond(item.added).atZone(zone).toLocalTime()
                     .toString().take(5), Modifier.align(Alignment.Center), fontSize = 13.sp)
                 if (supported) Text(if (i in selected) "✓" else "○", color = Color.White, fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.TopEnd).padding(3.dp)
@@ -115,13 +139,25 @@ private fun PhotoResults(prompt: ToolPrompt, hits: SearchHits.Photos) {
         }
     }
     if (!supported) Text("此系统不支持相册回收站。可选择照片所在文件夹，逐个确认删除。", color = quiet, fontSize = 13.sp)
+    if (supported && Build.VERSION.SDK_INT >= 31 && !android.provider.MediaStore.canManageMedia(context)) {
+        TextButton({
+            runCatching {
+                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_MANAGE_MEDIA)
+                    .setData(android.net.Uri.fromParts("package", context.packageName, null)))
+            }
+        }, contentPadding = PaddingValues(0.dp)) {
+            Text("允许「管理媒体」后，删除不再弹系统二次确认", fontSize = 12.sp, color = quiet)
+        }
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         if (supported) {
-            val all = selected.size == hits.size
-            TextButton({ selected = if (all) emptySet() else hits.items.indices.toSet() }) { Text(if (all) "全不选" else "全选") }
+            val all = selected.size == items.size
+            TextButton({ manual = true; selected = if (all) emptySet() else items.indices.toSet() }) { Text(if (all) "全不选" else "全选") }
             Button({ prompt.choose(selected) }, enabled = selected.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                contentPadding = PaddingValues(horizontal = 12.dp)) { Text("移到回收站 (" + selected.size + ")") }
+                contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Text((if (aiPicked && !manual) "确认删除 (" else "移到回收站 (") + selected.size + ")")
+            }
         }
         TextButton({ prompt.answer.complete(false) }) { Text(if (selected.isEmpty()) "完成" else "不删除") }
     }

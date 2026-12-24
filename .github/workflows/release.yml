@@ -49,7 +49,20 @@ jobs:
     needs: [meta, core]
     steps:
       - uses: actions/checkout@v4
+      # 发布包强制使用固定调试签名，缺失或指纹不符直接失败，杜绝覆盖安装签名冲突。
+      - name: Restore pinned debug keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::缺少 ANDROID_DEBUG_KEYSTORE_B64，拒绝发布随机签名的 APK。"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+          echo "ANDROID_DEBUG_KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
       - run: ./scripts/docker.sh android
+      - name: Verify pinned APK signature
+        run: ./scripts/verify-apk-signature.sh target/docker/android/app-debug.apk
       - name: Stage Android APK
         run: |
           mkdir -p dist

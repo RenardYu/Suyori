@@ -1,3 +1,4 @@
+use crate::harness::tools::apps;
 use crate::harness::{gui_guard, mcp, skills};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -574,13 +575,22 @@ fn valid_glob(glob: &str) -> bool {
     glob.len() <= 64 && !glob.contains(['/', '\\', ':']) && !glob.chars().any(char::is_control)
 }
 
-fn valid_package_name(pkg: &str) -> bool {
-    !pkg.is_empty()
-        && pkg.len() <= 128
-        && pkg.contains('.')
-        && pkg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenFileArgs {
+    scope: Scope,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    app: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrashMediaArgs {
+    ids: Vec<i64>,
+    #[serde(default)]
+    reason: String,
 }
 
 fn normalize_root(path: &mut String) {
@@ -716,7 +726,48 @@ pub fn validate_tool_args(name: &str, raw: &str) -> Option<Value> {
                 "ocr": doc.ocr,
             }))
         }
-        "media_metadata" | "delete_file" | "make_folder" | "open_file" => {
+        "open_file" => {
+            let target: OpenFileArgs = serde_json::from_str(raw).ok()?;
+            if !valid_path(&target.path, false)
+                || (!target.app.trim().is_empty() && !apps::valid_app_query(&target.app))
+            {
+                return None;
+            }
+            let mut out = json!({"scope": target.scope.id(), "path": target.path});
+            // 显式指定优先；未指定时为音乐 App 加密格式推断来源应用，避免被系统播放器接管。
+            let (label, package) = if target.app.trim().is_empty() {
+                match apps::preferred_package_for_path(&target.path) {
+                    Some(pkg) => (
+                        apps::display_name(pkg).unwrap_or(pkg).to_owned(),
+                        pkg.to_owned(),
+                    ),
+                    None => (String::new(), String::new()),
+                }
+            } else {
+                apps::resolve(&target.app)
+            };
+            if !label.is_empty() {
+                out["app"] = json!(label);
+            }
+            if !package.is_empty() {
+                out["package_name"] = json!(package);
+            }
+            Some(out)
+        }
+        "trash_media" => {
+            let t: TrashMediaArgs = serde_json::from_str(raw).ok()?;
+            let mut seen = std::collections::HashSet::new();
+            if t.ids.is_empty()
+                || t.ids.len() > 100
+                || t.ids.iter().any(|&id| id < 1 || !seen.insert(id))
+                || t.reason.chars().count() > 200
+                || t.reason.chars().any(char::is_control)
+            {
+                return None;
+            }
+            Some(json!({"ids": t.ids, "reason": t.reason.trim()}))
+        }
+        "media_metadata" | "delete_file" | "make_folder" => {
             let target: Target = serde_json::from_str(raw).ok()?;
             if !valid_path(&target.path, false) {
                 return None;
@@ -1105,11 +1156,16 @@ pub fn validate_tool_args(name: &str, raw: &str) -> Option<Value> {
             if args.as_object()?.len() != 1 {
                 return None;
             }
-            let pkg = args["package_name"].as_str()?.trim();
-            if !valid_package_name(pkg) {
+            // 新契约传 app（名称或包名），兼容旧版 package_name。
+            let raw_app = args
+                .get("app")
+                .or_else(|| args.get("package_name"))?
+                .as_str()?;
+            if !apps::valid_app_query(raw_app) {
                 return None;
             }
-            Some(json!({"package_name": pkg}))
+            let (label, package) = apps::resolve(raw_app);
+            Some(json!({"app": label, "package_name": package}))
         }
         "read_notifications" => {
             let n: NotificationsArgs = serde_json::from_str(raw).ok()?;

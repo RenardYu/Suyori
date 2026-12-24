@@ -28,6 +28,9 @@ case "${1:-core}" in
     secret_args=(--secret "id=license,src=$license")
     if [[ -s "$keystore" ]]; then
       secret_args+=(--secret "id=debug_keystore,src=$keystore")
+    else
+      # 随机调试签名与发布包不同，装到已有 Suyori 的手机上会签名冲突。
+      echo "警告：未找到固定调试签名 $keystore，本次 APK 不能覆盖安装发布版。" >&2
     fi
     docker buildx build --platform linux/amd64 --target packages --progress=plain "${@:2}" \
       "${secret_args[@]}" --output type=local,dest=target/docker/android .

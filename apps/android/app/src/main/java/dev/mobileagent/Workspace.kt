@@ -33,7 +33,8 @@ enum class AccessMode(val label: String, val detail: String) {
         is DeviceAction.ReadFile, is DeviceAction.ReadDocument, is DeviceAction.CreateFile,
         is DeviceAction.MakeFolder, is DeviceAction.Move, is DeviceAction.CalendarQuery,
         is DeviceAction.ContactsSearch, is DeviceAction.QueryMedia, is DeviceAction.ClipboardRead,
-        is DeviceAction.ReadNotifications, is DeviceAction.MediaControl -> this == FULL
+        is DeviceAction.ReadNotifications, is DeviceAction.MediaControl, is DeviceAction.OpenApp,
+        is DeviceAction.OpenUrl, is DeviceAction.OpenFile -> this == FULL
         else -> false
     }
 }
@@ -212,10 +213,11 @@ class Workspace @JvmOverloads constructor(
             val app = getApplication<Application>()
             val result = withContext(Dispatchers.IO) {
                 val wsRoot = runCatching { AgentRoot.of(app, folder) }.getOrNull()
-                val wsRes = wsRoot?.let { runCatching { it.open(app, relativePath) }.getOrNull() }
-                if (wsRes != null && wsRes.optString("status") == "opened") wsRes
+                val preferred = preferredPackageFor(relativePath)
+                val wsRes = wsRoot?.let { runCatching { it.open(app, relativePath, preferred) }.getOrNull() }
+                if (wsRes != null && wsRes.optString("status") in setOf("opened", "app_only")) wsRes
                 else if (StorageAccess.allFiles(app)) {
-                    runCatching { AgentRoot.device(app).open(app, relativePath) }.getOrNull()
+                    runCatching { AgentRoot.device(app).open(app, relativePath, preferred) }.getOrNull()
                 } else wsRes
             }
             if (result == null || result.has("error")) {
@@ -231,8 +233,19 @@ class Workspace @JvmOverloads constructor(
         return page.tasks
     }
 
-    internal suspend fun exportDiagnosticLogs(currentOnly: Boolean): String =
-        engine.exportLogs(thread = if (currentOnly) current else null, limit = 300)
+    // 导出时附带版本、设备与权限概况，便于用户把日志发来直接定位问题（不含任何密钥和文件正文）。
+    internal suspend fun exportDiagnosticLogs(currentOnly: Boolean): String {
+        val app = getApplication<Application>()
+        val header = buildString {
+            appendLine("Suyori ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
+            appendLine("设备：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})")
+            appendLine("访问模式：${mode.label} · 所有文件访问：${StorageAccess.allFiles(app)} · 照片权限：${PhotoCount.available(app)}" +
+                (if (android.os.Build.VERSION.SDK_INT >= 31) " · 管理媒体：${android.provider.MediaStore.canManageMedia(app)}" else ""))
+            appendLine("规划模式：$planMode · GUI 实验室：$guiAgentEnabled")
+            appendLine()
+        }
+        return header + engine.exportLogs(thread = if (currentOnly) current else null, limit = 300)
+    }
 
     internal val updates = Updates(app.getSharedPreferences("release-check", 0))
     private var versionJob: Job? = null
@@ -465,6 +478,7 @@ class Workspace @JvmOverloads constructor(
     // 相册查找、勾选和系统回调分属不同提示。每个提示只接收一次当前会话的答复。
     private suspend fun search(id: Long, provider: Provider, action: DeviceAction.Search): JSONObject {
         val app = getApplication<Application>()
+        if (action is DeviceAction.TrashMedia) return trashMedia(id, provider, action)
         val period = PhotoPeriod.of(action as DeviceAction.FindPhotos)
         fun result(status: String, count: Int = 0, partial: Boolean = false) =
             JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", true)
@@ -500,6 +514,42 @@ class Workspace @JvmOverloads constructor(
             ?: return result("changed")
         if (!ask(ToolPrompt(action, provider, system = sender))) return result("denied")
         val verified = runCatching { PhotoLibrary.verify(app, hits, chosen) }.getOrDefault(false)
+        return if (verified) result("trashed", chosen.size) else result("unverified")
+    }
+
+    // AI 选片删除：同一张卡片里给出「AI 帮我删」与「我自己挑」两种模式，系统回收站可在 30 天内恢复。
+    private suspend fun trashMedia(id: Long, provider: Provider, action: DeviceAction.TrashMedia): JSONObject {
+        val app = getApplication<Application>()
+        fun result(status: String, count: Int = 0, partial: Boolean = false) =
+            JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", true)
+                .put("status", status).put("count", count).put("partial", partial)
+        suspend fun ask(request: ToolPrompt) = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            tool = request
+            try {
+                val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                if (accepted && request.selected.isNotEmpty()) writing = true
+                accepted
+            } finally {
+                if (tool === request) tool = null
+            }
+        }
+        if (!PhotoCount.available(app)) {
+            val permission = ToolPrompt(action, provider)
+            if (!ask(permission)) return result(if (permission.permissionDenied) "no_access" else "denied")
+        }
+        val hits = try { withContext(Dispatchers.IO) { PhotoLibrary.byIds(app, action.ids, action.reason) } }
+            catch (e: CancellationException) { throw e }
+            catch (_: SecurityException) { return result("no_access") }
+            catch (_: Exception) { return result("unavailable") }
+        if (hits.size == 0) return result("changed")
+        val review = ToolPrompt(action, provider, hits)
+        if (!ask(review) || review.selected.isEmpty()) return result("viewed", hits.size, hits.partial)
+        val chosen = review.selected.sorted().map { hits.items[it] }
+        val sender = try { withContext(Dispatchers.IO) { PhotoLibrary.trashPicked(app, chosen) } } catch (_: Exception) { null }
+            ?: return result("changed")
+        if (!ask(ToolPrompt(action, provider, system = sender))) return result("denied")
+        val verified = runCatching { PhotoLibrary.verifyGone(app, chosen) }.getOrDefault(false)
         return if (verified) result("trashed", chosen.size) else result("unverified")
     }
 
@@ -553,7 +603,7 @@ class Workspace @JvmOverloads constructor(
             catch (_: Exception) { return failure("unavailable") }
             approved = false
         }
-        if (action is DeviceAction.OpenFile || action is DeviceAction.BatchFileOps) approved = false
+        if (action is DeviceAction.BatchFileOps) approved = false
         val promptObj = ToolPrompt(action, provider, place = place, snapshot = snapshot)
         if (!approved && !ask(id, promptObj)) {
             return failure("permission_denied")
@@ -691,12 +741,12 @@ class Workspace @JvmOverloads constructor(
                             val status = when (statusCode) {
                                 "denied", "permission_denied" -> "已拒绝"
                                 "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match", "plan_mode_blocked" -> "已跳过"
-                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened", "updated", "batch_done" -> "已完成"
+                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened", "updated", "batch_done", "launched", "app_only", "sent" -> "已完成"
                                 else -> "未完成"
                             }
                             engine.logEvent(
                                 category = "tool_exec",
-                                summary = "${action.javaClass.simpleName} -> ${statusCode.ifEmpty { "ok" }} (${elapsedMs}ms)",
+                                summary = "${action.toolKey.ifEmpty { action.javaClass.simpleName }} -> ${statusCode.ifEmpty { "ok" }} (${elapsedMs}ms)",
                                 level = if (receipt.has("error")) "warn" else "info",
                                 task = id,
                                 detail = JSONObject()
@@ -705,6 +755,8 @@ class Workspace @JvmOverloads constructor(
                                     .put("total", receipt.optInt("total", receipt.optInt("total_matches", -1)))
                                     .put("returned", receipt.optInt("returned", -1))
                                     .put("truncated", receipt.optBoolean("truncated", false))
+                                    .put("label", action.label.take(120))
+                                    .put("hint", receipt.optString("hint").take(200))
                             )
                             // 查找和列目录在活动行显示精确总数或返回数。
                             val detail = when {

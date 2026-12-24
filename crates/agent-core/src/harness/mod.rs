@@ -26,6 +26,8 @@ pub struct AgentOptions<'a> {
     pub plan_mode: bool,
     pub gui_agent_enabled: bool,
     pub extra_prompt_tail: String,
+    /// 当前用户请求，用于尾段焦点回显。
+    pub current_goal: Option<&'a str>,
 }
 
 /// 将普通请求升级为 Harness 管理的本机 Agent 请求（含分层提示词与平台工具表）。
@@ -37,6 +39,7 @@ pub fn enable_agent(body: &mut Value, api: &str, opts: AgentOptions<'_>) {
         opts.plan_mode,
         opts.gui_agent_enabled,
         &opts.extra_prompt_tail,
+        opts.current_goal,
     );
     let responses = api == "responses";
     body["tool_choice"] = json!("auto");

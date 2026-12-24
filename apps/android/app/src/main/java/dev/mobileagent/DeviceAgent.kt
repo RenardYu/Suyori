@@ -25,6 +25,11 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
     data class FindPhotos(val days: Int, val offset: Int) : Search("查找相册中的照片", "search_photos") {
         init { require(days in 1..31 && offset in 0..3650) }
     }
+    // AI 按条件选出的照片：只接受 query_media 返回的媒体库 ID，执行前由用户在同一张卡片确认或改为自己挑。
+    data class TrashMedia(val ids: List<Long>, val reason: String) :
+        Search("AI 选出 ${ids.size} 张照片待删除", "trash_media") {
+        init { require(ids.size in 1..100 && ids.all { it > 0 } && ids.toSet().size == ids.size && reason.length <= 200) }
+    }
 
     // 文件工具都在某个范围根目录下按相对路径操作。
     sealed class Files(label: String, key: String) : DeviceAction(label, key) {
@@ -101,8 +106,9 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
         val topN: Int = 10
     ) : Files("分析存储占用（" + path.ifEmpty { scope.title } + "）", "storage_breakdown")
 
-    data class OpenFile(override val scope: Scope, override val path: String) :
-        Files("打开「$path」", "open_file")
+    data class OpenFile(override val scope: Scope, override val path: String,
+                        val app: String = "", val packageName: String = "") :
+        Files("打开「$path」" + if (app.isNotEmpty()) "（$app）" else "", "open_file")
 
     data class BatchOp(val op: String, val path: String, val to: String = "", val content: String = "")
 
@@ -154,17 +160,19 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
     data class McpCall(val server: String, val tool: String, val argumentsJson: String) : DeviceAction("调用 MCP「$server/$tool」", "mcp_call")
     data class OpenUrl(val url: String) : DeviceAction("打开网页「$url」", "open_url")
     data class ListApps(val query: String, val limit: Int) : DeviceAction("查看已安装应用", "list_apps")
-    data class OpenApp(val packageName: String) : DeviceAction("打开应用「$packageName」", "open_app")
+    data class OpenApp(val app: String, val packageName: String) :
+        DeviceAction("打开应用「${app.ifEmpty { packageName }}」", "open_app")
     data class ReadNotifications(val query: String, val limit: Int) : DeviceAction("读取近期通知摘要", "read_notifications")
     data class UiObserve(val includeScreenshot: Boolean) : DeviceAction("读取当前屏幕无障碍树", "ui_observe")
     data class UiAct(val action: String, val nodeId: Int, val x: Int, val y: Int, val text: String, val direction: String) :
         DeviceAction("屏幕操作（$action）", "ui_act")
     data class ShizukuExec(val command: String) : DeviceAction("Shizuku 执行「$command」", "shizuku_exec")
 
+    // 与 Rust 工具注册表的 Approval::EveryTime 保持一致；打开文件/应用/网页按访问模式审批。
     val alwaysConfirm: Boolean
-        get() = this is Existing || this is BatchFileOps || this is OpenFile ||
+        get() = this is Existing || this is BatchFileOps || this is TrashMedia ||
             this is ClipboardWrite || this is ShareContent || this is CalendarCreate ||
-            this is DraftMessage || this is McpCall || this is UiAct || this is ShizukuExec || this is OpenApp || this is OpenUrl
+            this is DraftMessage || this is McpCall || this is UiAct || this is ShizukuExec
 
     enum class Page(val key: String, val title: String, val action: String) {
         WIFI("wifi", " Wi-Fi ", Settings.ACTION_WIFI_SETTINGS),
@@ -211,7 +219,7 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
             is MediaControl -> OsTools.mediaControl(context, action)
             is OpenUrl -> OsTools.openUrl(context, url)
             is ListApps -> OsTools.listApps(context, query, limit)
-            is OpenApp -> OsTools.openApp(context, packageName)
+            is OpenApp -> OsTools.openApp(context, app, packageName)
             is ReadNotifications -> {
                 if (!NotificationBuffer.isListenerEnabled(context)) {
                     JSONObject().put("error", "no_access").put("hint", "未开启通知监听权限，请在侧栏「高级实验室」中前往系统设置启用。")
@@ -230,6 +238,8 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
         private val sortOrders = setOf("asc", "desc")
         private val searchSorts = setOf("relevance", "modified", "size", "name")
         private val planStatuses = setOf("pending", "in_progress", "done", "skipped")
+        private val packagePattern = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$""")
+        internal fun validPackage(pkg: String) = pkg.length <= 128 && packagePattern.matches(pkg)
 
         fun parse(name: String, args: JSONObject): DeviceAction {
             fun text(key: String) = args.get(key) as String
@@ -257,6 +267,11 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
                 "search_photos" -> {
                     checkKeys(setOf("days", "offset"), setOf("days", "offset"))
                     FindPhotos(args.get("days") as Int, args.get("offset") as Int)
+                }
+                "trash_media" -> {
+                    checkKeys(setOf("ids", "reason"), setOf("ids"))
+                    val arr = args.getJSONArray("ids")
+                    TrashMedia(List(arr.length()) { arr.getLong(it) }, args.optString("reason", ""))
                 }
                 "search_files" -> {
                     checkKeys(
@@ -329,8 +344,10 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
                     StorageBreakdown(scope, p, topN)
                 }
                 "open_file" -> {
-                    checkKeys(setOf("scope", "path"), setOf("scope", "path"))
-                    OpenFile(scope, path())
+                    checkKeys(setOf("scope", "path", "app", "package_name"), setOf("scope", "path"))
+                    val app = args.optString("app", "").also { require(it.length <= 60) }
+                    val pkg = args.optString("package_name", "").also { require(it.isEmpty() || validPackage(it)) }
+                    OpenFile(scope, path(), app, pkg)
                 }
                 "create_text_file" -> {
                     checkKeys(setOf("scope", "path", "content"), setOf("scope", "path", "content"))
@@ -423,7 +440,12 @@ internal sealed class DeviceAction(val label: String, val toolKey: String = "") 
                 "mcp_call" -> McpCall(text("server"), text("tool"), args.optString("arguments_json", "{}"))
                 "open_url" -> OpenUrl(text("url"))
                 "list_apps" -> ListApps(args.optString("query", ""), args.optInt("limit", 40))
-                "open_app" -> OpenApp(text("package_name"))
+                "open_app" -> {
+                    checkKeys(setOf("app", "package_name"), setOf("app"))
+                    val app = text("app").trim().also { require(it.isNotEmpty() && it.length <= 60) }
+                    val pkg = args.optString("package_name", "").also { require(it.isEmpty() || validPackage(it)) }
+                    OpenApp(app, pkg)
+                }
                 "read_notifications" -> ReadNotifications(args.optString("query", ""), args.optInt("limit", 20))
                 "ui_observe" -> UiObserve(args.optBoolean("include_screenshot", false))
                 "ui_act" -> UiAct(

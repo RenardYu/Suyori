@@ -18,7 +18,7 @@ android {
         // 仅打包有 Rust 核心的架构，避免 32 位设备安装后缺少动态库。
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 17
+        versionCode = 18
         versionName = "0.1.0"
     }
     signingConfigs {
@@ -26,7 +26,13 @@ android {
             // 优先使用宿主机或容器秘密挂载的固定调试签名，避免清理缓存或换机后无法覆盖安装。
             val custom = System.getenv("ANDROID_DEBUG_KEYSTORE")?.takeIf { it.isNotBlank() }?.let(::File)
                 ?: File(System.getProperty("user.home"), ".config/suyori/debug.keystore")
-            if (custom.isFile) storeFile = custom
+            if (custom.isFile) {
+                // 固定签名的证书指纹锁定在 apps/android/signing-cert.sha256，禁止更换。
+                storeFile = custom
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
     compileOptions {

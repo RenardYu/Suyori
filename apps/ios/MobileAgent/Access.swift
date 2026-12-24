@@ -27,8 +27,8 @@ enum AccessMode: String, CaseIterable {
     func allows(_ action: FileAction) -> Bool {
         switch action {
         case .list, .search, .grep, .metadata, .duplicates, .breakdown: self != .ask
-        case .read, .readDoc, .create, .folder, .move: self == .full
-        case .overwrite, .edit, .delete, .batch, .open: false
+        case .read, .readDoc, .create, .folder, .move, .open: self == .full
+        case .overwrite, .edit, .delete, .batch: false
         }
     }
 }

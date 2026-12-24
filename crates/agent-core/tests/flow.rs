@@ -1423,3 +1423,122 @@ fn p1_p2_p3_memory_compaction_sandbox_skills_mcp_and_gui_guard_work() {
     }
     assert_eq!(req["tool_choice"], "none");
 }
+
+#[test]
+fn registry_drives_apps_media_and_policy() {
+    let db = Workspace::new();
+    let inspect = |tool: &str, args: Value| {
+        db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls",
+        "message":{"tool_calls":[{"type":"function","id":"x","function":{"name":tool,"arguments":args.to_string()}}]}}]}}))
+    };
+    // 加密音乐自动路由到来源 App；普通文件保持原样；显式 app 解析别名。
+    let enc = inspect(
+        "open_file",
+        json!({"scope":"device","path":"Music/qqmusic/song/打扰一下乐团 - Hey Guys [mqms2].mgg2.flac","app":""}),
+    );
+    assert_eq!(enc["args"]["package_name"], "com.tencent.qqmusic");
+    assert_eq!(enc["args"]["app"], "QQ音乐");
+    assert_eq!(
+        inspect(
+            "open_file",
+            json!({"scope":"device","path":"Music/a.mp3","app":""})
+        )["args"],
+        json!({"scope":"device","path":"Music/a.mp3"})
+    );
+    assert_eq!(
+        inspect(
+            "open_file",
+            json!({"scope":"device","path":"Music/a.mp3","app":"网易云"})
+        )["args"]["package_name"],
+        "com.netease.cloudmusic"
+    );
+    // open_app 支持名称、包名与旧参数；拒绝空值和多余字段。
+    assert_eq!(
+        inspect("open_app", json!({"app":"QQ音乐"}))["args"],
+        json!({"app":"QQ音乐","package_name":"com.tencent.qqmusic"})
+    );
+    assert_eq!(
+        inspect("open_app", json!({"package_name":"com.tencent.mm"}))["args"]["app"],
+        "微信"
+    );
+    assert_eq!(
+        inspect("open_app", json!({"app":"小众应用"}))["args"]["package_name"],
+        ""
+    );
+    assert!(inspect("open_app", json!({"app":""}))["error"].is_string());
+    assert!(inspect("open_app", json!({"app":"微信","x":1}))["error"].is_string());
+    // trash_media 只接受互异正整数 ID。
+    assert_eq!(
+        inspect("trash_media", json!({"ids":[3,1,2],"reason":"今天的截图"}))["args"]["ids"],
+        json!([3, 1, 2])
+    );
+    for bad in [
+        json!({"ids":[]}),
+        json!({"ids":[0]}),
+        json!({"ids":[1,1]}),
+        json!({"ids":[1],"path":"a"}),
+    ] {
+        assert!(inspect("trash_media", bad)["error"].is_string());
+    }
+    // 注册表元数据：平台过滤与审批级别。
+    let android = db.run(json!({"op":"tool_catalog","platform":"android"}));
+    let find = |cat: &Value, name: &str| {
+        cat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .cloned()
+    };
+    assert_eq!(
+        find(&android, "trash_media").unwrap()["alwaysConfirm"],
+        true
+    );
+    assert_eq!(find(&android, "open_file").unwrap()["alwaysConfirm"], false);
+    assert_eq!(find(&android, "open_file").unwrap()["planBlocked"], true);
+    assert_eq!(find(&android, "list_files").unwrap()["parallel"], true);
+    assert!(find(&android, "ui_observe").is_none());
+    let ios = db.run(json!({"op":"tool_catalog","platform":"ios"}));
+    assert!(find(&ios, "trash_media").is_none() && find(&ios, "run_shortcut").is_some());
+    let lab = db.run(json!({"op":"tool_catalog","platform":"android","gui_agent_enabled":true}));
+    assert!(find(&lab, "ui_observe").is_some());
+    // 模型可见的工具名与注册表一致，ask_user 保持第一位。
+    let start = db.run(json!({"op":"start","agent":true,"platform":"android","goal":"帮我打开QQ音乐","grant":"once","model":"example"}));
+    let tools = start["request"]["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["function"]["name"], "ask_user");
+    assert_eq!(tools.len(), android["tools"].as_array().unwrap().len());
+    let system = start["request"]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Current focus") && system.contains("帮我打开QQ音乐"));
+}
+
+#[test]
+fn trimmed_page_keeps_cursor_and_topic_shift_ignores_generic_words() {
+    let db = Workspace::new();
+    let started = db.run(json!({"op":"start","agent":true,"provider":"deepseek","platform":"android","goal":"列出音乐","grant":"once","model":"deepseek-flash"}));
+    let resp = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+        {"type":"function","id":"l1","function":{"name":"list_files","arguments":json!({"scope":"device","path":"Music/qqmusic/song"}).to_string()}}]}}]});
+    let step = db.run(json!({"op":"harness_step","api":"chat","response":resp}));
+    let entries: Vec<Value> = (0..200)
+        .map(|i| json!({"name":format!("Artist {i} - A Very Long Song Title Number {i} [mqms2].mgg2.flac"),"directory":false,"size":5_700_000,"modified":"2026-12-24 10:00"}))
+        .collect();
+    let out = db.run(json!({
+        "op":"harness_append_batch","api":"chat","request":started["request"],"state":step["state"],"items":step["items"],
+        "results":[{"callId":"l1","name":"list_files","receipt":{"path":"Music/qqmusic/song","total":629,"offset":0,"limit":200,"returned":200,"has_more":true,"next_offset":200,"entries":entries}}]
+    }));
+    assert_eq!(out["receiptTruncated"], true);
+    let msgs = out["request"]["messages"].as_array().unwrap();
+    let receipt: Value =
+        serde_json::from_str(msgs.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let returned = receipt["returned"].as_u64().unwrap();
+    assert!(returned < 200);
+    assert_eq!(receipt["next_offset"].as_u64().unwrap(), returned);
+    assert_eq!(receipt["total"], 629);
+
+    // 「还有今天有什么图片」含泛化词「还有」，仍应判定为从音乐切到图片。
+    let db2 = Workspace::new();
+    db2.run(json!({"op":"start","agent":true,"model":"deepseek-flash","provider":"deepseek","goal":"我QQ音乐下载了多少首歌","grant":"once"}));
+    db2.run(json!({"op":"complete","id":1,"response":{"choices":[{"finish_reason":"stop","message":{"content":"QQ音乐下载了 629 首歌，最近一首是 Adele 的歌曲。"}}]}}));
+    let turn = db2.run(json!({"op":"start","agent":true,"thread":1,"model":"deepseek-flash","provider":"deepseek","goal":"还有今天有什么图片","grant":"once"}));
+    let system = turn["request"]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("shifts to a new topic"));
+}

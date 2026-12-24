@@ -141,6 +141,7 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
                 plan_mode,
                 gui_agent_enabled,
                 extra_prompt_tail: tail,
+                current_goal: Some(goal),
             },
         );
     }
