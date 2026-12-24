@@ -76,6 +76,14 @@ struct Composer: View {
                         .padding(.vertical, 7).padding(.horizontal, 11).background(mist, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                 }.accessibilityIdentifier("permissions").fixedSize(horizontal: true, vertical: false)
+                Button { store.togglePlanMode() } label: {
+                    Text(store.planMode ? "规划中" : "规划")
+                        .font(.subheadline.weight(store.planMode ? .semibold : .regular))
+                        .foregroundStyle(store.planMode ? accent : .secondary)
+                        .padding(.vertical, 7).padding(.horizontal, 10)
+                        .background(store.planMode ? accent.opacity(0.14) : mist, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }.disabled(store.busy || store.waiting).fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 Button { show(.models) } label: {
                     HStack(spacing: 5) {

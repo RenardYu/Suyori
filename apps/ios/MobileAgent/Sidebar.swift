@@ -48,6 +48,8 @@ struct Sidebar: View {
                     if !searching {
                         entry(.models, "slider.horizontal.3", "模型配置", store.effective?.label ?? "选择模型")
                         entry(.access, "checkmark.shield", "操作权限", store.mode.label)
+                        entry(.memory, "brain", "记忆与规则", "管理")
+                        entry(.skills, "puzzlepiece.extension", "技能与 MCP", "扩展")
                         entry(.logs, "doc.text.magnifyingglass", "诊断日志", "导出")
                         Divider().padding(.vertical, 18)
                     }
@@ -153,6 +155,160 @@ struct DiagnosticsSheet: View {
                     }
                     loading = false
                 }
+        }
+    }
+}
+
+struct MemorySheet: View {
+    @ObservedObject var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var items = [[String: Any]]()
+    @State private var key = ""
+    @State private var content = ""
+    @State private var kind = "user_rule"
+    @State private var status: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if store.current != nil {
+                    Section("当前会话上下文") {
+                        Button("手动压缩早期轮次上下文") {
+                            Task { status = await store.compactCurrentThread() }
+                        }
+                    }
+                }
+                Section("新增记忆或规则") {
+                    TextField("简短标识（如 music_dir）", text: $key)
+                    TextField("规则或习惯内容", text: $content, axis: .vertical).lineLimit(2...4)
+                    Picker("类型", selection: $kind) {
+                        Text("用户规则").tag("user_rule")
+                        Text("设备记忆").tag("auto_memory")
+                    }.pickerStyle(.segmented)
+                    Button("保存") {
+                        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let c = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !k.isEmpty, !c.isEmpty else { return }
+                        Task {
+                            items = await store.saveMemory(key: k, content: c, kind: kind)
+                            key = ""; content = ""; status = "已保存"
+                        }
+                    }.disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || content.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let status { Section { Text(status).foregroundStyle(accent) } }
+                Section("已保存（\(items.count)）") {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        let k = item["key"] as? String ?? ""
+                        let c = item["content"] as? String ?? ""
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(k).font(.subheadline.bold())
+                                Text(c).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("删除", role: .destructive) {
+                                Task { items = await store.deleteMemory(key: k) }
+                            }.font(.footnote)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("记忆与规则").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+            .task { items = await store.listMemories() }
+        }
+    }
+}
+
+struct SkillsMcpSheet: View {
+    @ObservedObject var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab = 0
+    @State private var skills = [[String: Any]]()
+    @State private var servers = [[String: Any]]()
+    @State private var skillName = ""
+    @State private var skillDesc = ""
+    @State private var skillBody = ""
+    @State private var mcpName = ""
+    @State private var mcpUrl = ""
+    @State private var mcpToken = ""
+    @State private var status: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("分类", selection: $tab) {
+                    Text("Skills (\(skills.count))").tag(0)
+                    Text("Remote MCP (\(servers.count))").tag(1)
+                }.pickerStyle(.segmented)
+                if let status { Section { Text(status).foregroundStyle(accent) } }
+                if tab == 0 {
+                    Section("已安装技能") {
+                        ForEach(Array(skills.enumerated()), id: \.offset) { _, s in
+                            let name = s["name"] as? String ?? ""
+                            let builtin = s["builtin"] as? Bool ?? false
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(name + (builtin ? " · 内置" : "")).font(.subheadline.bold())
+                                    Text(s["description"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !builtin {
+                                    Button("删除", role: .destructive) {
+                                        Task { skills = await store.deleteSkill(name: name) }
+                                    }.font(.caption)
+                                }
+                            }
+                        }
+                    }
+                    Section("新建技能") {
+                        TextField("英文标识（如 daily-note）", text: $skillName)
+                        TextField("一句话说明", text: $skillDesc)
+                        TextField("步骤说明（Markdown）", text: $skillBody, axis: .vertical).lineLimit(3...6)
+                        Button("保存技能") {
+                            Task {
+                                skills = await store.saveSkill(name: skillName, description: skillDesc, body: skillBody)
+                                skillName = ""; skillDesc = ""; skillBody = ""; status = "已保存技能"
+                            }
+                        }.disabled(skillName.isEmpty || skillDesc.isEmpty || skillBody.isEmpty)
+                    }
+                } else {
+                    Section("添加公网 HTTPS MCP 服务") {
+                        TextField("服务名称（如 notion）", text: $mcpName)
+                        TextField("https://...", text: $mcpUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField("可选 Bearer Token", text: $mcpToken)
+                        Button("添加并拉取工具") {
+                            Task {
+                                let (ok, msg, updated) = await store.saveMcpServer(name: mcpName, url: mcpUrl, token: mcpToken)
+                                servers = updated; status = msg
+                                if ok { mcpName = ""; mcpUrl = ""; mcpToken = "" }
+                            }
+                        }.disabled(mcpName.isEmpty || mcpUrl.isEmpty)
+                    }
+                    Section("已连接服务") {
+                        ForEach(Array(servers.enumerated()), id: \.offset) { _, s in
+                            let name = s["name"] as? String ?? ""
+                            let count = (s["tools"] as? [[String: Any]])?.count ?? 0
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(name) · \(count) 个工具").font(.subheadline.bold())
+                                    Text(s["url"] as? String ?? "").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("移除", role: .destructive) {
+                                    Task { servers = await store.deleteMcpServer(name: name) }
+                                }.font(.caption)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("技能与 MCP").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+            .task {
+                skills = await store.listSkills()
+                servers = await store.listMcpServers()
+            }
         }
     }
 }

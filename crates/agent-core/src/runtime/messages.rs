@@ -1,6 +1,6 @@
-use crate::harness::{self, context, telemetry};
+use crate::harness::{self, context, mcp, skills, telemetry};
 use crate::protocol::provider::{self, Checklist, Failure, Platform, Provider};
-use crate::storage::{conversations, diagnostics};
+use crate::storage::{conversations, diagnostics, memory};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -55,6 +55,12 @@ pub struct Start {
     /// 宿主可选提供本机自然日（YYYY-MM-DD），便于模型准确理解「今天/昨天」。
     #[serde(default)]
     today: Option<String>,
+    /// 是否开启只读规划模式（Plan Mode）：保留工具 Schema 命中缓存，策略层拦截写操作。
+    #[serde(default)]
+    plan_mode: bool,
+    /// Android 实验室：是否显式开启跨应用混合 GUI Agent（默认关闭）。
+    #[serde(default)]
+    gui_agent_enabled: bool,
 }
 
 pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission> {
@@ -70,6 +76,8 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
         thread,
         replace,
         today,
+        plan_mode,
+        gui_agent_enabled,
     } = start;
     let (goal, model) = (goal.trim(), model.trim());
     if goal.is_empty()
@@ -106,7 +114,8 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
         let Some(turns) = conversations::raw_turns(tx, id, provider.id(), model)? else {
             return Ok(Err("请切回原模型或新建对话。"));
         };
-        context::assemble(&turns, goal, agent)
+        let comp = memory::latest_compaction(tx, id)?;
+        context::assemble_with_compaction(&turns, comp.as_ref(), goal, agent)
     } else {
         context::assemble(&[], goal, agent)
     };
@@ -114,12 +123,25 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     let (route, mut body) =
         provider::request(&provider, model, goal, chat && !agent, assembled.messages);
     if agent {
+        let mut tail = String::new();
+        if let Some(mem_block) = memory::prompt_block(tx)? {
+            tail.push_str(&mem_block);
+        }
+        tail.push_str(&skills::catalog_prompt_block(tx)?);
+        if let Some(mcp_block) = mcp::prompt_block(tx)? {
+            tail.push_str(&mcp_block);
+        }
         harness::enable_agent(
             &mut body,
             route,
-            platform,
-            today,
-            assembled.telemetry.topic_shifted,
+            harness::AgentOptions {
+                platform,
+                today,
+                topic_shifted: assembled.telemetry.topic_shifted,
+                plan_mode,
+                gui_agent_enabled,
+                extra_prompt_tail: tail,
+            },
         );
     }
     if streaming {
@@ -129,9 +151,14 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     if !conversations::replace_review(tx, thread, replace)? {
         return Ok(Err("待审清单已变化，请重新查看"));
     }
+    let (db_provider, db_provider_ext) = match provider {
+        Provider::OpenAI => (Some("openai"), None),
+        Provider::DeepSeek => (Some("deepseek"), None),
+        Provider::Custom => (None, Some("custom")),
+    };
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO tasks(goal,model,status,draft,api,stream_state,kind,thread_id,work_thread,provider,agent) VALUES(?,?,'planning',NULL,?,?,?,?,?,?,?)",
-        params![goal, model, route, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), provider.id(), agent],
+        "INSERT OR IGNORE INTO tasks(goal,model,status,draft,api,stream_state,kind,thread_id,work_thread,provider,provider_ext,agent) VALUES(?,?,'planning',NULL,?,?,?,?,?,?,?,?)",
+        params![goal, model, route, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), db_provider, db_provider_ext, agent],
     )?;
     if inserted != 1 {
         return Ok(Err("已有任务正在处理，请先完成或取消"));
@@ -153,6 +180,7 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
         json!({
             "api": route,
             "agent": agent,
+            "planMode": plan_mode,
             "today": today,
             "goalPreview": telemetry::preview(goal, 80),
             "rawTurns": assembled.telemetry.raw_turns,

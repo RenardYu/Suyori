@@ -8,12 +8,20 @@
 | --- | --- | --- |
 | list | 无 | 按最新一轮 ID 降序列出 30 个会话或工作任务，包含活动任务 |
 | history | thread、before | 本地读取指定会话中 ID 小于 before 的最近 30 轮，按 ID 升序返回 |
-| start | goal、model、kind、provider、grant、stream、thread、replace、agent、platform、today（可选） | kind 默认 work。model 为空时拒绝创建。联网必须提供 grant，进入 planning 后返回一次 request。today 为本地日期 YYYY-MM-DD |
+| start | goal、model、kind、provider、grant、stream、thread、replace、agent、platform、today、plan_mode、gui_agent_enabled（后三项可选） | kind 默认 work。model 为空时拒绝创建。联网必须提供 grant。provider 支持 openai / deepseek / custom（自定义 OpenAI 兼容 HTTPS）。plan_mode 开启只读规划态；gui_agent_enabled 仅 Android 实验室显式开启时注入混合 GUI 工具 |
 | photo_count | kind、goal、thread、replace、limited、days | 原生本机按天计数，写入一条只读回答，不生成联网请求 |
-| agent_frame | api、seq、frame、state（首帧省略） | 工作模式按单次推理从 1 计数，在内存返回 state 和公开 delta，终帧返回 response。无数据库操作 |
-| inspect | api、response | 校验完整模型回复。done 为真时结束本轮推理，追问同时返回 callId 用于查重。done 为假时返回调用 ID、回传项、工具名及参数，仍须宿主授权 |
-| harness_step | api、response、state（首步省略） | Rust 驱动的 Agent 单步状态机。统一执行响应校验、callId 去重、重复动作检测、步数与熔断判定，返回 done / duplicate / tool 与更新后 state。无数据库操作 |
-| harness_append | api、request、state、items、callId、name、receipt | 将工具回执按 24 KiB 预算裁剪后追加进 request，并在步内压缩更早的大回执；触及 20 步、权限拒绝或同工具连续 3 次报错时自动置 tool_choice=none |
+| agent_frame | api、seq、frame、state（首帧省略） | 工作模式按单次推理从 1 计数，支持单轮最多 8 条并行 tool_calls，终帧返回 response。无数据库操作 |
+| inspect | api、response | 校验完整模型回复（兼容旧单调用）。done 为假时返回调用 ID、回传项、工具名及参数 |
+| harness_step | api、response、state、plan_mode（后两项可选） | Rust 驱动的 Agent 多工具批次状态机。统一执行响应校验、并行只读判定、Plan Mode 写拦截、callId 去重、重复动作检测、步数与熔断判定，返回 calls / parallel / state。无数据库操作 |
+| harness_append / harness_append_batch | api、request、state、items、results（或单条 callId/name/receipt） | 将批次或单条工具回执按预算裁剪后追加进 request，步内压缩历史大回执；触及 20 步、权限拒绝、敏感界面拦截、GUI 画面 3 步停滞或同工具连续 3 次报错时自动置 tool_choice=none |
+| set_plan | id、steps | 持久化当前任务的实时步骤清单 `plan_json`（1–12 步） |
+| record_undo / mark_undone / list_undo | task、thread、scope、action、path、target_path、backup_key | 记录、查询和标记本地文件变更的软撤销快照元数据 |
+| list_memories / upsert_memory / delete_memory | key、content、kind（user_rule/auto_memory）、thread | 管理跨会话用户规则与设备习惯记忆，自动注入系统提示词尾段 |
+| compact_thread / context_stats | thread、summary（可选） | 非破坏性影子区间压缩（不删原始任务历史）与上下文用量查询 |
+| list_skills / load_skill / upsert_skill / delete_skill | name、description、triggers、body | 管理内置与自定义 `SKILL.md` 技能（仅指令，不执行原生代码），按需载入正文 |
+| list_mcp_servers / upsert_mcp_server / delete_mcp_server / mcp_rpc_request | name、url、enabled、tools | 管理公网 HTTPS Remote MCP 服务（严格 SSRF 校验，Token 仅存 Keystore/Keychain）与 JSON-RPC 2.0 载荷生成 |
+| run_data_query | rows_json、sql | 零权限内存 SQLite 只读 SELECT/WITH 沙箱计算（表名 `data`，最多 2000 行） |
+| check_gui_screen | package、summary | Rust 统一判定 Android 前台界面是否命中银行/支付/密码/验证码敏感拦截红线 |
 | progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 21 行（0–20）。提交后返回 recorded |
 | log_event | category、summary、level、thread、task、detail（后四项可选） | 记录脱敏诊断事件到 SQLite `diagnostic_events`（自动过滤 Bearer/sk- 与正文并滚动保留最近 2000 条） |
 | export_logs | thread、limit（可选） | 导出脱敏诊断日志文本 report 与事件/轮次元数据，供用户排查上下文、工具调用和错误原因 |
@@ -151,7 +159,7 @@ kind 取 chat 或 work，与传输协议 api 独立。未启用 agent 的 chat �
 
 ## 持久化与故障恢复
 
-构建 11 的 SQLite V7 新增 options，V8 新增 activity，V9 新增脱敏诊断事件表 `diagnostic_events`（滚动保留最近 2000 条，随清空历史一并清理）。两列对旧数据默认为空。工作流的中间文本分片仅在内存保留，工具进度和终态按事务持久化。活动任务中断不会自动重新操作。文件提供方与 SQLite 不共享事务，异常中断后应先检查所选目录。
+构建 11 的 SQLite V7 新增 options，V8 新增 activity，V9 新增脱敏诊断事件表 `diagnostic_events`（滚动保留最近 2000 条），V10 新增 `plan_json` 与 `undo_records` 撤销记录表，V11 新增 `memories` 长期记忆表与 `compaction_summaries` 非破坏性影子压缩表，V12 新增 `provider_ext`（支持 `custom` 端点）、`skills` 技能表与 `mcp_servers` 远端 MCP 配置表。旧数据平滑迁移兼容。工作流的中间文本分片仅在内存保留，工具进度和终态按事务持久化。活动任务中断不会自动重新操作。文件提供方与 SQLite 不共享事务，异常中断后应先检查所选目录。
 
 Android 由 `Workspace` 使用 `noBackupFilesDir/agent.sqlite`，iOS 由 `Engine` 使用 `Application Support/agent.sqlite` 并标记排除备份。两端首次打开工作区都会调用 list，由共享核心打开或创建私有文件。每个应用沙箱一个库，同一安装中的多个模型共用任务历史。当前没有应用内多用户隔离。卸载或清除应用数据可能丢失本地记录。
 

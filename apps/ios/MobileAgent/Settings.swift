@@ -42,8 +42,11 @@ struct Settings: View {
                 }
             } label: {
                 HStack {
-                    badge(provider == .openai ? "C" : "D", provider == .openai ? accent : .blue)
-                    description(provider.label, saved ? provider.model : (provider == .openai ? "OpenAI API" : "DeepSeek API"))
+                    let letter = provider == .openai ? "C" : (provider == .deepseek ? "D" : "自")
+                    let color: Color = provider == .openai ? accent : (provider == .deepseek ? .blue : .green)
+                    let fallbackDesc = provider == .openai ? "OpenAI API" : (provider == .deepseek ? "DeepSeek API" : "OpenAI 兼容 HTTPS 端点")
+                    badge(letter, color)
+                    description(provider.label, saved ? provider.model : fallbackDesc)
                     if saved {
                         status(store.selected == provider)
                     } else {
@@ -83,12 +86,21 @@ private struct ProfileEditor: View {
     let provider: Provider
     let close: () -> Void
     @State private var draft = ""
+    @State private var customURL = Provider.customBaseURL
+    @State private var manualModel = ""
     @State private var choice: String?
     @State private var choosing = false
     @FocusState private var enteringKey: Bool
-    private var model: String { choice ?? provider.model }
+    private var model: String {
+        let m = manualModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if provider == .custom, !m.isEmpty { return m }
+        return choice ?? provider.model
+    }
+    private var urlValid: Bool {
+        provider != .custom || customURL.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("https://")
+    }
     private var usable: Bool {
-        token.isEmpty ? saved : token.utf8.allSatisfy { (33...126).contains($0) }
+        urlValid && (token.isEmpty ? saved : token.utf8.allSatisfy { (33...126).contains($0) })
     }
     @State private var deleting = false
     @State private var failed = false
@@ -98,11 +110,19 @@ private struct ProfileEditor: View {
     var body: some View {
         Form {
             Section {
+                if provider == .custom {
+                    TextField("Base URL（https://...）", text: $customURL)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 SecureField(saved ? "已保存 API Key，留空沿用" : "粘贴 API Key", text: $draft)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .focused($enteringKey).submitLabel(.done)
                     .onChange(of: token) { _, _ in choice = nil }
                     .accessibilityIdentifier("token")
+                if provider == .custom {
+                    TextField("模型 ID（留空使用已选模型）", text: $manualModel)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 Link(destination: provider.keyPage) {
                     Label("获取 API Key", systemImage: "arrow.up.right.square")
                 }
@@ -144,9 +164,12 @@ private struct ProfileEditor: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存并使用") {
+                    if provider == .custom {
+                        UserDefaults.standard.set(customURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Provider.customBaseURLKey)
+                    }
                     if store.save(token, model: model, for: provider) { close() } else { failed = true }
                 }
-                .disabled(!usable || (token.isEmpty && model == provider.model))
+                .disabled(!usable || (token.isEmpty && model == provider.model && (provider != .custom || customURL == Provider.customBaseURL)))
                 .accessibilityIdentifier("save-profile")
             }
         }

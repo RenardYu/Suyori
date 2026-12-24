@@ -25,8 +25,8 @@ pub fn bound_receipt(mut receipt: Value, budget: usize) -> (String, bool) {
         return (serialized, false);
     }
 
-    // 优先裁剪列表类字段（entries / matches），保留 total/has_more 等聚合统计。
-    for key in ["entries", "matches"] {
+    // 优先裁剪列表类字段（entries / matches / groups / results / top_files），保留 total/has_more 等聚合统计。
+    for key in ["entries", "matches", "groups", "results", "top_files"] {
         if receipt.get(key).and_then(Value::as_array).is_some() {
             while receipt[key].as_array().map_or(0, Vec::len) > 1
                 && receipt.to_string().len() > budget

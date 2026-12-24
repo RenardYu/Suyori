@@ -23,10 +23,17 @@ enum class AccessMode(val label: String, val detail: String) {
 
     // 只决定是否弹出应用内确认。系统权限始终由用户在系统界面授予。
     internal fun allows(action: DeviceAction) = when (action) {
+        is DeviceAction.UpdatePlan, is DeviceAction.RunDataQuery, is DeviceAction.LoadSkill -> true
         is DeviceAction.Search -> this == FULL
-        is DeviceAction.ListFiles -> this == FULL || (this == ASSISTED && action.scope == Scope.WORKSPACE)
-        is DeviceAction.FindFiles -> this == FULL || (this == ASSISTED && action.scope == Scope.WORKSPACE)
-        is DeviceAction.ReadFile, is DeviceAction.CreateFile, is DeviceAction.MakeFolder, is DeviceAction.Move -> this == FULL
+        is DeviceAction.ListFiles, is DeviceAction.FindFiles, is DeviceAction.GrepFiles,
+        is DeviceAction.MediaMetadata, is DeviceAction.FindDuplicates, is DeviceAction.StorageBreakdown,
+        is DeviceAction.WebSearch, is DeviceAction.WebFetch, is DeviceAction.SaveMemory,
+        is DeviceAction.ForgetMemory, is DeviceAction.ListApps ->
+            this == FULL || (this == ASSISTED && (action !is DeviceAction.Files || action.scope == Scope.WORKSPACE))
+        is DeviceAction.ReadFile, is DeviceAction.ReadDocument, is DeviceAction.CreateFile,
+        is DeviceAction.MakeFolder, is DeviceAction.Move, is DeviceAction.CalendarQuery,
+        is DeviceAction.ContactsSearch, is DeviceAction.QueryMedia, is DeviceAction.ClipboardRead,
+        is DeviceAction.ReadNotifications, is DeviceAction.MediaControl -> this == FULL
         else -> false
     }
 }
@@ -34,7 +41,9 @@ enum class AccessMode(val label: String, val detail: String) {
 // 点击发送时固定当前输入和目标。一次授权只能用于本条消息。
 internal class Submission(val kind: String, val goal: String, val provider: Provider?, val model: String?, val thread: Long? = null,
                           val replace: Long? = null, val files: List<Attachment> = emptyList(),
-                          private val agent: Boolean = kind == "work") {
+                          private val agent: Boolean = kind == "work",
+                          private val planMode: Boolean = false,
+                          private val guiAgentEnabled: Boolean = false) {
     fun command(): JSONObject {
         val display = (listOf(goal.trim()) + files.map { "📎 " + it.name }).filter { it.isNotEmpty() }.joinToString("\n")
         val data = JSONObject().put("v", 1).put("op", "start").put("kind", kind).put("goal", display)
@@ -43,6 +52,8 @@ internal class Submission(val kind: String, val goal: String, val provider: Prov
         requireNotNull(provider)
         return data.put("model", requireNotNull(model)).put("provider", provider.id)
             .put("today", java.time.LocalDate.now().toString())
+            .put("plan_mode", planMode)
+            .put("gui_agent_enabled", guiAgentEnabled)
             .put(if (agent) "agent" else "stream", true).put("grant", "once")
     }
 }
@@ -95,9 +106,122 @@ class Workspace @JvmOverloads constructor(
 
     fun open(job: Record?) {
         if (busy || writing) return
-        if (current != job?.thread) mode = AccessMode.ASK
+        if (current != job?.thread) {
+            mode = AccessMode.ASK
+            sessionAllowedTools.clear()
+            lastUndo = null
+        }
         kind = job?.kind ?: "work"
         current = job?.thread
+    }
+
+    var planMode by mutableStateOf(false)
+        private set
+    fun togglePlanMode() { if (!busy && !waiting) planMode = !planMode }
+
+    private val labPrefs = app.getSharedPreferences("suyori-lab", 0)
+    var guiAgentEnabled by mutableStateOf(labPrefs.getBoolean("gui_agent", false))
+        private set
+    fun setGuiAgentEnabled(enabled: Boolean) {
+        guiAgentEnabled = enabled
+        labPrefs.edit().putBoolean("gui_agent", enabled).apply()
+        if (!enabled) SuyoriAccessibilityService.emergencyPaused = false
+    }
+
+    internal fun receiveSharedContent(sharedText: String?, uris: List<android.net.Uri>) {
+        if (!sharedText.isNullOrBlank()) {
+            val prev = input
+            input = if (prev.isBlank()) sharedText else "$prev\n$sharedText"
+        }
+        if (uris.isNotEmpty()) attach(uris)
+    }
+
+    internal suspend fun listMemories(): List<JSONObject> = engine.listMemories()
+    internal suspend fun saveMemory(key: String, content: String, kind: String): List<JSONObject> =
+        engine.upsertMemory(key, content, kind, current)
+    internal suspend fun deleteMemory(key: String): List<JSONObject> = engine.deleteMemory(key)
+    internal suspend fun compactCurrentThread(): String {
+        val tid = current ?: return "当前无活跃会话"
+        val res = engine.compactThread(tid)
+        val err = res.optString("error")
+        return if (err.isNotEmpty()) err else "已压缩前 ${res.optInt("coveredTurns")} 轮上下文"
+    }
+
+    internal suspend fun listSkills(): List<JSONObject> = engine.listSkills()
+    internal suspend fun saveSkill(name: String, desc: String, body: String): List<JSONObject> =
+        engine.upsertSkill(name, desc, body)
+    internal suspend fun deleteSkill(name: String): List<JSONObject> = engine.deleteSkill(name)
+
+    internal suspend fun listMcpServers(): List<JSONObject> = engine.listMcpServers()
+    internal suspend fun saveMcpServer(name: String, url: String, token: String): Triple<Boolean, String, List<JSONObject>> {
+        val tools = withContext(Dispatchers.IO) {
+            val rpc = JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "tools/list").put("params", JSONObject())
+            val resp = WebTools.mcpRpc(url, token.takeIf { it.isNotBlank() }, rpc)
+            resp.optJSONObject("result")?.optJSONArray("tools") ?: org.json.JSONArray()
+        }
+        val res = engine.upsertMcpServer(name, url, tools)
+        val err = res.optString("error")
+        if (err.isNotEmpty()) return Triple(false, err, engine.listMcpServers())
+        if (token.isNotBlank()) withContext(Dispatchers.IO) { profiles.saveSecret("mcp.$name", token) }
+        return Triple(true, "已保存 $name（发现 ${tools.length()} 个工具）", engine.listMcpServers())
+    }
+    internal suspend fun deleteMcpServer(name: String): List<JSONObject> {
+        withContext(Dispatchers.IO) { profiles.removeSecret("mcp.$name") }
+        return engine.deleteMcpServer(name)
+    }
+
+    var livePlan by mutableStateOf(emptyList<PlanStep>())
+        private set
+
+    // 会话级细粒度授权记忆：仅限当前会话，切换会话/工作区/清空时重置，绝不绕过高危动作。
+    private val sessionAllowedTools = mutableSetOf<String>()
+    internal var lastUndo by mutableStateOf<UndoRecordItem?>(null)
+        private set
+
+    private fun allowsInSession(action: DeviceAction): Boolean {
+        if (mode.allows(action)) return true
+        if (action.alwaysConfirm || action.toolKey.isEmpty()) return false
+        return action.toolKey in sessionAllowedTools
+    }
+
+    fun undoLastChange() {
+        val item = lastUndo ?: return
+        val key = item.backupKey ?: return
+        if (busy || waiting || writing) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                val (ok, msg) = withContext(Dispatchers.IO) {
+                    UndoManager.restore(getApplication(), key, folder)
+                }
+                if (ok) {
+                    engine.markUndone(item.id)
+                    lastUndo = null
+                }
+                error = msg
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    // 回复里的相对路径芯片点击后直接通过系统应用打开或预览。
+    fun openPathFromReply(relativePath: String) {
+        if (!validPath(relativePath, false)) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                val wsRoot = runCatching { AgentRoot.of(app, folder) }.getOrNull()
+                val wsRes = wsRoot?.let { runCatching { it.open(app, relativePath) }.getOrNull() }
+                if (wsRes != null && wsRes.optString("status") == "opened") wsRes
+                else if (StorageAccess.allFiles(app)) {
+                    runCatching { AgentRoot.device(app).open(app, relativePath) }.getOrNull()
+                } else wsRes
+            }
+            if (result == null || result.has("error")) {
+                error = result?.optString("hint")?.takeIf { it.isNotBlank() } ?: "无法直接打开「$relativePath」，请确认文件位置和存储权限。"
+            }
+        }
     }
 
     internal suspend fun earlier(thread: Long, before: Long): List<Record> {
@@ -136,12 +260,14 @@ class Workspace @JvmOverloads constructor(
         private set
     var models by mutableStateOf(Provider.entries.associateWith(profiles::model))
         private set
+    var customBaseUrl by mutableStateOf(profiles.customBaseUrl())
+        private set
 
-    suspend fun loadModels(provider: Provider, draft: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun loadModels(provider: Provider, draft: String, baseUrl: String? = null): List<String> = withContext(Dispatchers.IO) {
         val token = draft.ifEmpty {
             runCatching { profiles.read(provider) }.getOrNull() ?: throw ServiceError(0)
         }
-        fetchModels(provider) { url -> requestJson(url, token) }
+        fetchModels(provider, baseUrl ?: customBaseUrl) { url -> requestJson(url, token) }
     }
 
     suspend fun configure(action: (Profiles) -> Unit): Boolean {
@@ -150,6 +276,7 @@ class Workspace @JvmOverloads constructor(
         try {
             withContext(Dispatchers.IO) { action(profiles) }
             models = Provider.entries.associateWith(profiles::model)
+            customBaseUrl = profiles.customBaseUrl()
             if (needsSelection) {
                 needsSelection = false
                 permissions.edit().remove("mode").apply()
@@ -188,7 +315,10 @@ class Workspace @JvmOverloads constructor(
     }
 
     private fun selectFolder(selected: LocalFolder?) {
-        if (folder != (selected ?: defaultFolder)) mode = AccessMode.ASK
+        if (folder != (selected ?: defaultFolder)) {
+            mode = AccessMode.ASK
+            sessionAllowedTools.clear()
+        }
         if (selected == null) folders.remove(draftKey) else folders[draftKey] = selected
     }
 
@@ -233,7 +363,7 @@ class Workspace @JvmOverloads constructor(
             error = "当前服务不支持 PDF，请选择支持 PDF 的 OpenAI 模型，或发送文本。"
             return
         }
-        execute("start", message = Submission(kind, input, provider, models.getValue(provider), current, review?.id, attachments, agent = true))
+        execute("start", message = Submission(kind, input, provider, models.getValue(provider), current, review?.id, attachments, agent = true, planMode = planMode, guiAgentEnabled = guiAgentEnabled))
     }
 
     fun photosGranted() {
@@ -389,7 +519,7 @@ class Workspace @JvmOverloads constructor(
         fun failure(code: String) = JSONObject().put("error", code)
         val (automatic, workspace) = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
-            (active?.thread == current && mode.allows(action)) to folder
+            (active?.thread == current && allowsInSession(action)) to folder
         }
         val device = action.scope == Scope.DEVICE
         fun locate(): AgentRoot? = when {
@@ -423,9 +553,13 @@ class Workspace @JvmOverloads constructor(
             catch (_: Exception) { return failure("unavailable") }
             approved = false
         }
-        if (action is DeviceAction.OpenFile) approved = false
-        if (!approved && !ask(id, ToolPrompt(action, provider, place = place, snapshot = snapshot))) {
+        if (action is DeviceAction.OpenFile || action is DeviceAction.BatchFileOps) approved = false
+        val promptObj = ToolPrompt(action, provider, place = place, snapshot = snapshot)
+        if (!approved && !ask(id, promptObj)) {
             return failure("permission_denied")
+        }
+        if (promptObj.rememberSession) {
+            withContext(Dispatchers.Main) { sessionAllowedTools.add(action.toolKey) }
         }
         val writes = action is DeviceAction.Write
         if (writes) withContext(Dispatchers.Main) { writing = true }
@@ -433,8 +567,35 @@ class Workspace @JvmOverloads constructor(
             return withContext(Dispatchers.IO) {
                 try {
                     val target = root
-                    if (target != null) target.run(app, action, snapshot)
-                    else {
+                    if (target != null) {
+                        if (action is DeviceAction.BatchFileOps) {
+                            val (res, bk) = target.batchOps(app, action.scope, action.operations)
+                            if (bk != null) {
+                                val undoId = engine.recordUndo(id, current, action.scope.key, "batch_file_ops", "", null, bk)
+                                if (undoId != null) {
+                                    withContext(Dispatchers.Main) {
+                                        lastUndo = UndoRecordItem(undoId, action.scope.key, "batch_file_ops", "${action.operations.size} 项批量操作", null, bk, "available")
+                                    }
+                                }
+                            }
+                            res
+                        } else {
+                            val backupKey = if (action is DeviceAction.Write) {
+                                target.backupForUndo(app, action.scope, action, snapshot)
+                            } else null
+                            val res = target.run(app, action, snapshot)
+                            if (backupKey != null && !res.has("error")) {
+                                val targetPath = (action as? DeviceAction.Move)?.to
+                                val undoId = engine.recordUndo(id, current, action.scope.key, action.toolKey, action.path, targetPath, backupKey)
+                                if (undoId != null) {
+                                    withContext(Dispatchers.Main) {
+                                        lastUndo = UndoRecordItem(undoId, action.scope.key, action.toolKey, action.path, targetPath, backupKey, "available")
+                                    }
+                                }
+                            }
+                            res
+                        }
+                    } else {
                         val find = action as DeviceAction.FindFiles
                         MediaIndex.search(app, find.path, find.query, find.kind, find.modifiedWithinDays,
                             find.sort, find.offset, find.limit)
@@ -450,13 +611,44 @@ class Workspace @JvmOverloads constructor(
     }
 
     private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
+        if (action is DeviceAction.UpdatePlan) {
+            withContext(Dispatchers.Main) { livePlan = action.steps }
+            engine.setPlan(id, action.steps)
+            return JSONObject().put("status", "updated").put("steps", action.steps.size)
+        }
+        if (action is DeviceAction.RunDataQuery) {
+            return engine.runDataQuery(action.rowsJson, action.sql)
+        }
+        if (action is DeviceAction.LoadSkill) {
+            return engine.loadSkill(action.name)
+        }
+        if (action is DeviceAction.SaveMemory) {
+            engine.upsertMemory(action.key, action.content, action.kind, current)
+            return JSONObject().put("status", "saved").put("key", action.key)
+        }
+        if (action is DeviceAction.ForgetMemory) {
+            engine.deleteMemory(action.key)
+            return JSONObject().put("status", "deleted").put("key", action.key)
+        }
         if (action is DeviceAction.Search) return search(id, provider, action)
         if (action is DeviceAction.Files) return files(id, provider, action)
         val automatic = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
-            active?.thread == current && mode.allows(action)
+            active?.thread == current && allowsInSession(action)
         }
-        if (!automatic && !ask(id, ToolPrompt(action, provider))) return JSONObject().put("error", "permission_denied")
+        val promptObj = ToolPrompt(action, provider)
+        if (!automatic && !ask(id, promptObj)) return JSONObject().put("error", "permission_denied")
+        if (promptObj.rememberSession) withContext(Dispatchers.Main) { sessionAllowedTools.add(action.toolKey) }
+        if (action is DeviceAction.McpCall) {
+            return withContext(Dispatchers.IO) {
+                val server = engine.listMcpServers().firstOrNull {
+                    it.optString("name") == action.server && it.optBoolean("enabled", true)
+                } ?: return@withContext JSONObject().put("error", "not_found")
+                val rpc = engine.buildMcpRpc(System.currentTimeMillis(), action.tool, action.argumentsJson)
+                val token = profiles.readSecret("mcp.${action.server}")
+                WebTools.mcpRpc(server.optString("url"), token, rpc)
+            }
+        }
         return try {
             withContext(Dispatchers.IO) { action.execute(getApplication()) }
         } catch (e: CancellationException) {
@@ -470,6 +662,8 @@ class Workspace @JvmOverloads constructor(
         waiting = true
         playback.start(id)
         activity = emptyList()
+        livePlan = emptyList()
+        val activePlanMode = planMode
         network = viewModelScope.launch {
             var finished = false
             val reply = withContext(Dispatchers.IO) {
@@ -479,7 +673,7 @@ class Workspace @JvmOverloads constructor(
                         attachments.forEach { it.archive(dir) }
                         attachParts(request, api, attachments)
                     }
-                    val url = URL(provider.taskUrl(api))
+                    val url = URL(provider.taskUrl(api, customBaseUrl))
                     if (request.has("tools")) {
                         runAgent(api, request, { body ->
                             val stream = WorkStream(api)
@@ -489,15 +683,15 @@ class Workspace @JvmOverloads constructor(
                                 }
                             }
                             stream.response ?: result
-                        }) { action ->
+                        }, planMode = activePlanMode) { action ->
                             val startedAt = System.currentTimeMillis()
                             val receipt = perform(id, provider, action)
                             val elapsedMs = System.currentTimeMillis() - startedAt
                             val statusCode = receipt.optString("error", receipt.optString("status"))
                             val status = when (statusCode) {
                                 "denied", "permission_denied" -> "已拒绝"
-                                "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match" -> "已跳过"
-                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened" -> "已完成"
+                                "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match", "plan_mode_blocked" -> "已跳过"
+                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened", "updated", "batch_done" -> "已完成"
                                 else -> "未完成"
                             }
                             engine.logEvent(

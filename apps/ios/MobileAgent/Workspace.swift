@@ -5,6 +5,10 @@ struct ActivityLine: Codable {
     let text, label: String
 }
 
+struct PlanStep: Codable, Hashable {
+    let title, status: String
+}
+
 struct Job: Decodable, Identifiable {
     let id, thread: Int
     let title: String
@@ -15,6 +19,29 @@ struct Job: Decodable, Identifiable {
     let failure: String?
     let options: [String]
     let activity: [ActivityLine]
+    let plan: [PlanStep]
+
+    enum CodingKeys: String, CodingKey {
+        case id, thread, title, provider, goal, model, status, text, kind, created, failure, options, activity, plan
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        thread = try c.decode(Int.self, forKey: .thread)
+        title = try c.decode(String.self, forKey: .title)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        goal = try c.decode(String.self, forKey: .goal)
+        model = try c.decode(String.self, forKey: .model)
+        status = try c.decode(String.self, forKey: .status)
+        text = try c.decode(String.self, forKey: .text)
+        kind = try c.decode(ActivityKind.self, forKey: .kind)
+        created = try c.decode(TimeInterval.self, forKey: .created)
+        failure = try c.decodeIfPresent(String.self, forKey: .failure)
+        options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+        activity = try c.decodeIfPresent([ActivityLine].self, forKey: .activity) ?? []
+        plan = try c.decodeIfPresent([PlanStep].self, forKey: .plan) ?? []
+    }
 
     var active: Bool { status == "planning" || status == "review" }
     var label: String {
@@ -65,6 +92,28 @@ final class Workspace: ObservableObject {
     @Published private(set) var preview = ""
     @Published private(set) var playing: Int?
     @Published private(set) var activity = [ActivityLine]()
+    @Published private(set) var livePlan = [PlanStep]()
+    @Published private(set) var planMode = false
+    private var sessionAllowedActions = Set<FileAction>()
+
+    func togglePlanMode() {
+        guard !busy, !waiting else { return }
+        planMode.toggle()
+    }
+
+    func openPathFromReply(_ relativePath: String) {
+        guard LocalFolder.segments(relativePath, root: false) != nil else { return }
+        let targetFolder = folder
+        Task {
+            let prompt = FilePrompt(action: .open, folder: targetFolder, path: relativePath, provider: effective ?? .deepseek)
+            let receipt = await Task.detached { targetFolder.perform(prompt) }.value
+            if let url = receipt.previewURL {
+                openedFileURL = url
+            } else {
+                error = "无法预览「\(relativePath)」，请确认文件在当前工作区内。"
+            }
+        }
+    }
     private var target = ""
     private var tail = -1
     private var tick: Task<Void, Never>?
@@ -106,7 +155,10 @@ final class Workspace: ObservableObject {
 
     func open(_ job: Job?) {
         guard !busy, !writing else { return }
-        if current != job?.thread { mode = .ask }
+        if current != job?.thread {
+            mode = .ask
+            sessionAllowedActions.removeAll()
+        }
         current = job?.thread
         kind = job?.kind ?? .work
     }
@@ -119,6 +171,37 @@ final class Workspace: ObservableObject {
 
     func exportDiagnosticLogs(currentOnly: Bool) async throws -> String {
         try await engine.exportLogs(thread: currentOnly ? current : nil, limit: 300)
+    }
+
+    func listMemories() async -> [[String: Any]] { await engine.listMemories() }
+    func saveMemory(key: String, content: String, kind: String) async -> [[String: Any]] {
+        await engine.upsertMemory(key: key, content: content, kind: kind, thread: current)
+    }
+    func deleteMemory(key: String) async -> [[String: Any]] { await engine.deleteMemory(key: key) }
+    func compactCurrentThread() async -> String {
+        guard let tid = current else { return "当前无活跃会话" }
+        let res = await engine.compactThread(tid)
+        if let err = res["error"] as? String { return err }
+        return "已压缩前 \(res["coveredTurns"] as? Int ?? 0) 轮上下文"
+    }
+    func listSkills() async -> [[String: Any]] { await engine.listSkills() }
+    func saveSkill(name: String, description: String, body: String) async -> [[String: Any]] {
+        await engine.upsertSkill(name: name, description: description, body: body)
+    }
+    func deleteSkill(name: String) async -> [[String: Any]] { await engine.deleteSkill(name: name) }
+    func listMcpServers() async -> [[String: Any]] { await engine.listMcpServers() }
+    func saveMcpServer(name: String, url: String, token: String) async -> (Bool, String, [[String: Any]]) {
+        let rpc: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [String: Any]()]
+        let resp = await MobileWebAndOs.mcpRpc(url: url, token: token.isEmpty ? nil : token, payload: rpc)
+        let tools = ((resp["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+        let res = await engine.upsertMcpServer(name: name, url: url, tools: tools)
+        if let err = res["error"] as? String { return (false, err, await engine.listMcpServers()) }
+        if !token.isEmpty { _ = Profiles.saveSecret(token, for: "mcp.\(name)") }
+        return (true, "已保存 \(name)（发现 \(tools.count) 个工具）", await engine.listMcpServers())
+    }
+    func deleteMcpServer(name: String) async -> [[String: Any]] {
+        Profiles.removeSecret("mcp.\(name)")
+        return await engine.deleteMcpServer(name: name)
     }
 
     @Published var openedFileURL: URL?
@@ -175,7 +258,10 @@ final class Workspace: ObservableObject {
         // 回复期间不能更换工作区，工具调用的相对路径始终指向同一根目录。
         set {
             guard !busy, !writing, !waiting else { return }
-            if folder != newValue { mode = .ask }
+            if folder != newValue {
+                mode = .ask
+                sessionAllowedActions.removeAll()
+            }
             folders[draftKey] = newValue == engine.defaultFolder ? nil : newValue
         }
     }
@@ -204,10 +290,13 @@ final class Workspace: ObservableObject {
     @Published private(set) var writing = false
     private var decision: CheckedContinuation<Bool, Never>?
 
-    func resolve(_ request: FilePrompt, allow: Bool) {
+    func resolve(_ request: FilePrompt, allow: Bool, rememberSession: Bool = false) {
         guard request.id == prompt?.id, active?.thread == current, !busy, waiting else { return }
         // 批准写入后立即锁定，执行完成前不能取消或更换工作区。
         writing = allow && request.action.writes
+        if allow && rememberSession && !request.action.alwaysConfirm {
+            sessionAllowedActions.insert(request.action)
+        }
         prompt = nil
         decision?.resume(returning: allow)
         decision = nil
@@ -260,6 +349,7 @@ final class Workspace: ObservableObject {
                 command["model"] = provider.model
                 command["grant"] = "once"
                 command["agent"] = true
+                command["plan_mode"] = planMode
                 command["platform"] = "ios"
                 command["provider"] = provider.rawValue
                 let df = DateFormatter()
@@ -318,6 +408,8 @@ final class Workspace: ObservableObject {
             if let body = snapshot.request, let job = active, let provider, let token {
                 waiting = true
                 activity = []
+                livePlan = []
+                let activePlanMode = planMode
                 begin(job.id)
                 network = Task {
                     var response: Data?
@@ -327,7 +419,7 @@ final class Workspace: ObservableObject {
                         let api = snapshot.api ?? ""
                         let attached = try await engine.archive(files, turn: job.id, body: body, api: api)
                         try Task.checkCancellation()
-                        response = try await agent(job, provider, endpoint, token, attached, api: api)
+                        response = try await agent(job, provider, endpoint, token, attached, api: api, planMode: activePlanMode)
                     } catch let service as ServiceError {
                         failure = service.diagnostic
                     } catch let url as URLError where url.code == .timedOut {
@@ -430,7 +522,8 @@ extension Workspace {
             }
         }
         let allowed: Bool
-        if current == job.thread, mode.allows(request.action) {
+        let sessionAllowed = !request.action.alwaysConfirm && sessionAllowedActions.contains(request.action)
+        if current == job.thread, mode.allows(request.action) || sessionAllowed {
             allowed = true
             writing = request.action.writes
         } else {
@@ -455,17 +548,17 @@ extension Workspace {
         let word = switch receipt.error {
         case nil: "已完成"
         case "permission_denied"?: "已拒绝"
-        case "exists"?, "changed"?, "not_found_in_file"?, "ambiguous_match"?: "已跳过"
+        case "exists"?, "changed"?, "not_found_in_file"?, "ambiguous_match"?, "plan_mode_blocked"?: "已跳过"
         default: "未完成"
         }
-        let counted = receipt.error == nil && (request.action == .list || request.action == .search)
+        let counted = receipt.error == nil && (request.action == .list || request.action == .search || request.action == .grep)
         return word + " · " + request.label + (counted ? "（共 \(receipt.count ?? 0) 项）" : "")
     }
 
     // 与 Rust AGENT_STEPS 一致。
     static let steps = 20
 
-    private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String) async throws -> Data {
+    private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String, planMode: Bool = false) async throws -> Data {
         let invalid = URLError(.cannotParseResponse)
         guard var request = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw invalid }
         var state: [String: Any]?
@@ -479,48 +572,157 @@ extension Workspace {
                 }
             }
             let data = await stream.response ?? raw
-            let step = try await engine.harnessStep(data, api: api, state: state)
+            let step = try await engine.harnessStep(data, api: api, state: state, planMode: planMode)
             try Task.checkCancellation()
             state = step["state"] as? [String: Any]
             if step["done"] as? Bool == true {
                 return data
             }
             guard active?.id == job.id, !busy, waiting,
-                  let call = step["callId"] as? String,
-                  let tool = step["name"] as? String,
-                  let args = step["args"] as? [String: Any],
+                  let calls = step["calls"] as? [[String: Any]], !calls.isEmpty,
                   let items = step["items"] as? [[String: Any]],
                   let currentState = state else { throw invalid }
-            let duplicate = step["duplicate"] as? Bool == true
-            if !duplicate, let action = LocalSearch(tool: tool, args: args) {
-                return try await search(action, job: job)
-            }
-            let receipt: FileReceipt
-            if duplicate {
-                receipt = FileReceipt(error: .duplicateCall)
-            } else {
-                guard let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else {
-                    throw invalid
+
+            var batchResults = [[String: Any]]()
+            for item in calls {
+                guard let callId = item["callId"] as? String,
+                      let tool = item["name"] as? String,
+                      let args = item["args"] as? [String: Any] else { throw invalid }
+                let duplicate = item["duplicate"] as? Bool == true
+                let planBlocked = item["planBlocked"] as? Bool == true
+                if !duplicate && !planBlocked && tool == "update_plan",
+                   let rawSteps = args["steps"] as? [[String: String]] {
+                    let parsed = rawSteps.compactMap { s -> PlanStep? in
+                        guard let t = s["title"], let st = s["status"] else { return nil }
+                        return PlanStep(title: t, status: st)
+                    }
+                    livePlan = parsed
+                    await engine.setPlan(id: job.id, steps: rawSteps)
+                    batchResults.append(["callId": callId, "name": tool, "receipt": ["status": "updated", "steps": parsed.count]])
+                    continue
                 }
-                receipt = try await operate(proposal, job: job)
-                try Task.checkCancellation()
-                try await record(job.id, outcome(receipt, proposal))
-                await engine.logEvent(
-                    category: "tool_exec",
-                    summary: "\(tool) -> \(receipt.error ?? "ok")",
-                    level: receipt.error == nil ? "info" : "warn",
-                    task: job.id,
-                    detail: ["count": receipt.count ?? -1]
-                )
+                if !duplicate && !planBlocked, let action = LocalSearch(tool: tool, args: args) {
+                    return try await search(action, job: job)
+                }
+                let receipt: FileReceipt
+                if duplicate {
+                    receipt = FileReceipt(error: .duplicateCall)
+                } else if planBlocked {
+                    receipt = FileReceipt([
+                        "error": "plan_mode_blocked",
+                        "hint": "当前处于只读规划模式，已阻止写操作。请先输出方案。"
+                    ])
+                } else {
+                    if let handled = try await handleExtendedTool(tool: tool, args: args, job: job) {
+                        receipt = FileReceipt(handled)
+                    } else {
+                        guard let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else {
+                            throw invalid
+                        }
+                        receipt = try await operate(proposal, job: job)
+                        try Task.checkCancellation()
+                        try await record(job.id, outcome(receipt, proposal))
+                    }
+                    await engine.logEvent(
+                        category: "tool_exec",
+                        summary: "\(tool) -> \(receipt.error ?? "ok")",
+                        level: receipt.error == nil ? "info" : "warn",
+                        task: job.id,
+                        detail: ["count": receipt.count ?? -1]
+                    )
+                }
+                batchResults.append(["callId": callId, "name": tool, "receipt": receipt.rawObject])
             }
-            let appended = try await engine.harnessAppend(
-                api: api, request: request, state: currentState, items: items,
-                callId: call, name: tool, receipt: receipt.rawObject
+            let appended = try await engine.harnessAppendBatch(
+                api: api, request: request, state: currentState, items: items, results: batchResults
             )
             guard let nextRequest = appended["request"] as? [String: Any],
                   let nextState = appended["state"] as? [String: Any] else { throw invalid }
             request = nextRequest
             state = nextState
         }
+    }
+
+    private func handleExtendedTool(tool: String, args: [String: Any], job: Job) async throws -> [String: Any]? {
+        let out: [String: Any]
+        switch tool {
+        case "save_memory":
+            guard let key = args["key"] as? String, let content = args["content"] as? String else { return nil }
+            let kind = args["kind"] as? String ?? "auto_memory"
+            _ = await engine.upsertMemory(key: key, content: content, kind: kind, thread: job.thread)
+            out = ["status": "saved", "key": key]
+        case "forget_memory":
+            guard let key = args["key"] as? String else { return nil }
+            _ = await engine.deleteMemory(key: key)
+            out = ["status": "deleted", "key": key]
+        case "run_data_query":
+            guard let rows = args["rows_json"] as? String, let sql = args["sql"] as? String else { return nil }
+            out = await engine.runDataQuery(rowsJson: rows, sql: sql)
+        case "load_skill":
+            guard let name = args["name"] as? String else { return nil }
+            out = await engine.loadSkill(name: name)
+        case "web_search":
+            guard let q = args["query"] as? String else { return nil }
+            out = await MobileWebAndOs.webSearch(q, limit: args["limit"] as? Int ?? 5)
+        case "web_fetch":
+            guard let u = args["url"] as? String else { return nil }
+            out = await MobileWebAndOs.webFetch(u, maxChars: args["max_chars"] as? Int ?? 10000)
+        case "clipboard_read":
+            let text = UIPasteboard.general.string ?? ""
+            out = ["text": String(text.prefix(16384)), "empty": text.isEmpty]
+        case "clipboard_write":
+            guard let text = args["text"] as? String else { return nil }
+            UIPasteboard.general.string = text
+            out = ["status": "copied", "length": text.count]
+        case "calendar_query":
+            out = await MobileWebAndOs.calendarQuery(days: args["days"] as? Int ?? 7, offsetDays: args["offset_days"] as? Int ?? 0)
+        case "calendar_create":
+            guard let title = args["title"] as? String, let s = args["start_iso"] as? String, let e = args["end_iso"] as? String else { return nil }
+            out = await MobileWebAndOs.calendarCreate(title: title, startIso: s, endIso: e,
+                                                      location: args["location"] as? String ?? "",
+                                                      notes: args["notes"] as? String ?? "")
+        case "set_alarm_timer":
+            out = await MobileWebAndOs.createReminder(title: args["title"] as? String ?? "提醒")
+        case "contacts_search":
+            guard let q = args["query"] as? String else { return nil }
+            out = await MobileWebAndOs.contactsSearch(query: q, limit: args["limit"] as? Int ?? 10)
+        case "draft_message":
+            guard let ch = args["channel"] as? String, let rec = args["recipient"] as? String else { return nil }
+            let body = (args["body"] as? String ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let sub = (args["subject"] as? String ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let link = switch ch {
+            case "sms": "sms:\(rec)&body=\(body)"
+            case "email": "mailto:\(rec)?subject=\(sub)&body=\(body)"
+            default: "tel:\(rec)"
+            }
+            out = await MobileWebAndOs.openExternalURL(link)
+        case "open_url":
+            guard let u = args["url"] as? String else { return nil }
+            out = await MobileWebAndOs.openExternalURL(u)
+        case "run_shortcut":
+            guard let name = args["name"] as? String else { return nil }
+            out = await MobileWebAndOs.runShortcut(name: name, input: args["input"] as? String ?? "")
+        case "share_content":
+            out = ["status": "use_share_button", "hint": "内容已在回复中展示，可点回复下方的系统分享按钮转发。"]
+        case "query_media":
+            out = ["error": "use_search_photos", "hint": "在 iOS 上请使用 search_photos 查看本机相册照片。"]
+        case "mcp_call":
+            guard let srv = args["server"] as? String, let t = args["tool"] as? String else { return nil }
+            let argsJson = args["arguments_json"] as? String ?? "{}"
+            let servers = await engine.listMcpServers()
+            guard let found = servers.first(where: { ($0["name"] as? String) == srv && ($0["enabled"] as? Bool ?? true) }),
+                  let url = found["url"] as? String,
+                  let rpc = await engine.buildMcpRpc(id: Int(Date().timeIntervalSince1970), tool: t, argumentsJson: argsJson) else {
+                out = ["error": "not_found"]
+                break
+            }
+            let token = Profiles.readSecret("mcp.\(srv)")
+            out = await MobileWebAndOs.mcpRpc(url: url, token: token, payload: rpc)
+        default:
+            return nil
+        }
+        let status = out["error"] == nil ? "已完成" : "未完成"
+        try await record(job.id, "\(status) · \(tool)")
+        return out
     }
 }

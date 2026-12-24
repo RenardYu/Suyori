@@ -413,3 +413,21 @@ private fun TableView(headers: List<String>, rows: List<List<String>>) {
         }
     }
 }
+
+private val backtickPathRegex = Regex("""`([^`\n]{2,240})`""")
+
+// 从回复正文的行内代码片段中提取合法的本机相对文件路径（用于底部可点开芯片）。
+internal fun extractCitedFilePaths(text: String): List<String> {
+    val found = LinkedHashSet<String>()
+    for (m in backtickPathRegex.findAll(text)) {
+        val candidate = m.groupValues[1].trim().trimStart('/').trimEnd('/')
+        if (candidate.isEmpty() || candidate.contains("://") || candidate.startsWith(".")) continue
+        val last = candidate.substringAfterLast('/')
+        val hasExt = '.' in last && last.substringAfterLast('.').length in 1..10
+        if (hasExt && validPath(candidate, false)) {
+            found.add(candidate)
+            if (found.size >= 6) break
+        }
+    }
+    return found.toList()
+}

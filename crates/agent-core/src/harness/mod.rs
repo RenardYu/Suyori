@@ -1,7 +1,12 @@
 pub mod context;
 pub mod guard;
+pub mod gui_guard;
+pub mod mcp;
+pub mod policy;
 pub mod prompt;
+pub mod sandbox;
 pub mod session;
+pub mod skills;
 pub mod telemetry;
 pub mod tools;
 
@@ -14,15 +19,25 @@ use serde_json::{json, Value};
 pub use guard::AGENT_STEPS;
 pub use session::inspect;
 
+pub struct AgentOptions<'a> {
+    pub platform: Platform,
+    pub today: Option<&'a str>,
+    pub topic_shifted: bool,
+    pub plan_mode: bool,
+    pub gui_agent_enabled: bool,
+    pub extra_prompt_tail: String,
+}
+
 /// 将普通请求升级为 Harness 管理的本机 Agent 请求（含分层提示词与平台工具表）。
-pub fn enable_agent(
-    body: &mut Value,
-    api: &str,
-    platform: Platform,
-    today: Option<&str>,
-    topic_shifted: bool,
-) {
-    let instructions = prompt::build_instructions(platform, today, topic_shifted);
+pub fn enable_agent(body: &mut Value, api: &str, opts: AgentOptions<'_>) {
+    let instructions = prompt::build_instructions(
+        opts.platform,
+        opts.today,
+        opts.topic_shifted,
+        opts.plan_mode,
+        opts.gui_agent_enabled,
+        &opts.extra_prompt_tail,
+    );
     let responses = api == "responses";
     body["tool_choice"] = json!("auto");
     body["stream"] = json!(true);
@@ -36,7 +51,12 @@ pub fn enable_agent(
         body["messages"][0]["content"] = json!(instructions);
     }
     let strict = responses || body["tools"][0]["function"]["strict"] == true;
-    body["tools"] = json!(tools::schema::definitions(api, platform, strict));
+    body["tools"] = json!(tools::schema::definitions(
+        api,
+        opts.platform,
+        strict,
+        opts.gui_agent_enabled
+    ));
 }
 
 #[derive(Deserialize)]

@@ -115,6 +115,7 @@ pub enum Provider {
     #[default]
     OpenAI,
     DeepSeek,
+    Custom,
 }
 
 impl Provider {
@@ -122,6 +123,7 @@ impl Provider {
         match self {
             Self::OpenAI => "openai",
             Self::DeepSeek => "deepseek",
+            Self::Custom => "custom",
         }
     }
 }
@@ -202,7 +204,7 @@ pub fn request(
     });
     if openai {
         body["parallel_tool_calls"] = json!(false);
-    } else {
+    } else if matches!(provider, Provider::DeepSeek) {
         body["thinking"] = json!({"type":"disabled"});
     }
     ("chat", body)

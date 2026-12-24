@@ -1159,3 +1159,267 @@ fn new_file_tools_and_log_redaction_work() {
     assert!(!report.contains("隐私文件正文"));
     assert!(report.contains("[REDACTED"));
 }
+
+#[test]
+fn p0_parallel_batch_plan_mode_and_undo_work() {
+    let db = Workspace::new();
+
+    // 1. Plan Mode 启动保持工具表不变（保缓存），系统提示注入只读规划指令
+    let started = db.run(json!({
+        "op":"start","goal":"帮我整理下载目录的 PDF","model":"deepseek-flash","provider":"deepseek",
+        "grant":"once","agent":true,"plan_mode":true,"today":"2026-12-24"
+    }));
+    let sys = started["request"]["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(sys.contains("PLAN MODE ACTIVE"));
+    let task_id = started["tasks"][0]["id"].as_i64().unwrap();
+
+    // 2. 单轮多工具只读并发：同时调用 list_files + grep_files，harness_step 判定 parallel=true
+    let multi_resp = json!({"choices":[{"finish_reason":"tool_calls","message":{
+        "content":"同时排查两个目录",
+        "tool_calls":[
+            {"type":"function","id":"p1","function":{"name":"list_files","arguments":json!({"scope":"device","path":"Download"}).to_string()}},
+            {"type":"function","id":"p2","function":{"name":"grep_files","arguments":json!({"scope":"workspace","path":"","pattern":"发票"}).to_string()}}
+        ]
+    }}]});
+    let s1 =
+        db.run(json!({"op":"harness_step","api":"chat","response":multi_resp,"plan_mode":true}));
+    assert_eq!(s1["done"], false);
+    assert_eq!(s1["parallel"], true);
+    assert_eq!(s1["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(s1["calls"][0]["planBlocked"], false);
+    assert_eq!(s1["calls"][1]["planBlocked"], false);
+
+    // 批次拼装回执
+    let app = db.run(json!({
+        "op":"harness_append_batch","api":"chat","request":started["request"],"state":s1["state"],
+        "items":s1["items"],"results":[
+            {"callId":"p1","name":"list_files","receipt":{"path":"Download","total":3,"files":3,"folders":0,"entries":[]}},
+            {"callId":"p2","name":"grep_files","receipt":{"path":"","pattern":"发票","total_matches":1,"matches":[]}}
+        ]
+    }));
+    assert_eq!(app["forceText"], false);
+    assert_eq!(app["state"]["steps"], 2);
+
+    // 3. Plan Mode 下写操作 batch_file_ops 被策略层标记 planBlocked=true
+    let batch_resp = json!({"choices":[{"finish_reason":"tool_calls","message":{
+        "tool_calls":[{
+            "type":"function","id":"b1","function":{
+                "name":"batch_file_ops",
+                "arguments":json!({"scope":"workspace","operations":[
+                    {"op":"make_folder","path":"2026","to":"","content":""},
+                    {"op":"move_file","path":"a.pdf","to":"2026/a.pdf","content":""}
+                ]}).to_string()
+            }
+        }]
+    }}]});
+    let s2 = db.run(json!({"op":"harness_step","api":"chat","response":batch_resp,"state":app["state"],"plan_mode":true}));
+    assert_eq!(s2["planBlocked"], true);
+    assert_eq!(s2["calls"][0]["alwaysConfirm"], true);
+
+    // 4. update_plan + set_plan 持久化并在任务列表返回
+    let plan_steps = json!([
+        {"title":"扫描下载目录","status":"done"},
+        {"title":"按月份分组整理","status":"in_progress"}
+    ]);
+    assert_eq!(
+        db.run(json!({"op":"set_plan","id":task_id,"steps":plan_steps}))["recorded"],
+        true
+    );
+    let listed = db.run(json!({"op":"list"}));
+    assert_eq!(listed["tasks"][0]["plan"].as_array().unwrap().len(), 2);
+
+    // 5. 撤销记录写入、查询与标记已撤销
+    let undo_rec = db.run(json!({
+        "op":"record_undo","task":task_id,"scope":"workspace","action":"move_file",
+        "path":"a.pdf","target_path":"2026/a.pdf","backup_key":"bk_1"
+    }));
+    let undo_id = undo_rec["id"].as_i64().unwrap();
+    let undo_list = db.run(json!({"op":"list_undo","thread":task_id}));
+    assert_eq!(undo_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(undo_list["items"][0]["status"], "available");
+    assert_eq!(
+        db.run(json!({"op":"mark_undone","id":undo_id}))["undone"],
+        true
+    );
+    assert_eq!(
+        db.run(json!({"op":"mark_undone","id":undo_id}))["undone"],
+        false
+    );
+}
+
+#[test]
+fn p1_p2_p3_memory_compaction_sandbox_skills_mcp_and_gui_guard_work() {
+    let db = Workspace::new();
+
+    // P1: 记忆与规则持久化并注入系统提示词尾段
+    let mem = db.run(json!({
+        "op":"upsert_memory","key":"music_dir","kind":"user_rule",
+        "content":"我的歌曲默认放在 Music/qqmusic/song"
+    }));
+    assert_eq!(mem["saved"], true);
+    assert_eq!(
+        db.run(json!({"op":"list_memories"}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // P1: custom OpenAI 兼容服务商 + 非破坏性会话压缩
+    let t1 = db.run(json!({
+        "op":"start","goal":"先记住这批账单","model":"qwen-plus","provider":"custom",
+        "grant":"once","agent":true,"today":"2026-12-24"
+    }));
+    let sys = t1["request"]["messages"][0]["content"].as_str().unwrap();
+    assert!(sys.contains("Music/qqmusic/song"));
+    assert!(sys.contains("file-organizer"));
+    assert!(!t1["request"]["tools"].to_string().contains("ui_observe"));
+
+    let id1 = t1["tasks"][0]["id"].as_i64().unwrap();
+    db.run(json!({
+        "op":"complete","id":id1,
+        "response":{"choices":[{"finish_reason":"stop","message":{"content":"好的，已记录 3 笔账单共 420 元。"}}]}
+    }));
+    let comp = db.run(json!({"op":"compact_thread","thread":id1}));
+    assert_eq!(comp["compacted"], true);
+    assert_eq!(comp["coveredTurns"], 1);
+    let stats = db.run(json!({"op":"context_stats","thread":id1}));
+    assert_eq!(stats["hasCompaction"], true);
+
+    // P1: SSRF 防护 — web_fetch 拒绝私网/回环/非 HTTPS
+    let inspect = |name: &str, args: Value| {
+        db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls",
+        "message":{"tool_calls":[{"type":"function","id":"x1","function":{"name":name,"arguments":args.to_string()}}]}}]}}))
+    };
+    assert!(inspect(
+        "web_fetch",
+        json!({"url":"http://example.com","max_chars":1000})
+    )["error"]
+        .is_string());
+    assert!(inspect(
+        "web_fetch",
+        json!({"url":"https://127.0.0.1/admin","max_chars":1000})
+    )["error"]
+        .is_string());
+    assert!(inspect(
+        "web_fetch",
+        json!({"url":"https://192.168.1.1/","max_chars":1000})
+    )["error"]
+        .is_string());
+    assert_eq!(
+        inspect(
+            "web_fetch",
+            json!({"url":"https://example.com/article","max_chars":2000})
+        )["name"],
+        "web_fetch"
+    );
+
+    // P2: 零权限 SQLite 内存计算沙箱（支持精确聚合，拦截写/PRAGMA 注入）
+    let rows_json = json!([
+        {"category":"餐饮","amount":45.5},
+        {"category":"餐饮","amount":34.5},
+        {"category":"交通","amount":20.0}
+    ])
+    .to_string();
+    let dq = db.run(json!({
+        "op":"run_data_query","rows_json":rows_json,
+        "sql":"SELECT category, COUNT(*) AS cnt, SUM(amount) AS total FROM data GROUP BY category ORDER BY total DESC"
+    }));
+    assert_eq!(dq["row_count"], 2);
+    assert_eq!(dq["rows"][0]["category"], "餐饮");
+    assert_eq!(dq["rows"][0]["total"], 80.0);
+    assert!(db.run(json!({
+        "op":"run_data_query","rows_json":rows_json,
+        "sql":"DELETE FROM data"
+    }))["error"]
+        .is_string());
+
+    // P2: Skills 技能目录与按需加载 + 自定义技能保存
+    let skill_loaded = db.run(json!({"op":"load_skill","name":"bill-receipt-summary"}));
+    assert!(skill_loaded["skill"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("run_data_query"));
+    assert_eq!(
+        db.run(json!({
+            "op":"upsert_skill","name":"my-daily-note","description":"每日晚间复盘",
+            "triggers":"复盘","body":"1. 汇总今天笔记\n2. 写入 diary.md"
+        }))["saved"],
+        true
+    );
+
+    // P2: MCP Server 配置（拦截私网地址，允许公网 HTTPS）
+    assert!(db.run(json!({
+        "op":"upsert_mcp_server","name":"local","url":"https://10.0.0.1/mcp"
+    }))["error"]
+        .is_string());
+    assert_eq!(
+        db.run(json!({
+            "op":"upsert_mcp_server","name":"notion","url":"https://mcp.example.com/v1",
+            "tools":[{"name":"search_pages","description":"Search Notion"}]
+        }))["saved"],
+        true
+    );
+
+    // P3: 显式开启 gui_agent_enabled 才注入 GUI 工具；敏感界面与非法 Shizuku 命令强拦截
+    let t_gui = db.run(json!({
+        "op":"start","goal":"检查当前页面","model":"deepseek-flash","provider":"deepseek",
+        "grant":"once","agent":true,"gui_agent_enabled":true
+    }));
+    assert!(t_gui["request"]["tools"].to_string().contains("ui_observe"));
+    assert!(t_gui["request"]["tools"]
+        .to_string()
+        .contains("shizuku_exec"));
+    assert_eq!(
+        db.run(json!({"op":"check_gui_screen","package":"com.eg.android.AlipayGphone","summary":"首页"}))
+            ["blocked"],
+        true
+    );
+    assert_eq!(
+        db.run(
+            json!({"op":"check_gui_screen","package":"com.tencent.mm","summary":"请输入支付密码"})
+        )["blocked"],
+        true
+    );
+    assert_eq!(
+        db.run(json!({"op":"check_gui_screen","package":"com.tencent.mm","summary":"聊天列表"}))
+            ["blocked"],
+        false
+    );
+    assert_eq!(
+        inspect("shizuku_exec", json!({"command":"pm list packages"}))["name"],
+        "shizuku_exec"
+    );
+    assert!(inspect(
+        "shizuku_exec",
+        json!({"command":"pm list packages; rm -rf /"})
+    )["error"]
+        .is_string());
+    assert!(inspect("shizuku_exec", json!({"command":"rm -rf /sdcard"}))["error"].is_string());
+
+    // P3: ui_observe 连续 3 次相同 screen_hash 自动熔断 forceText=true
+    let mut state: Value = Value::Null;
+    let mut req =
+        json!({"messages":[{"role":"system","content":"sys"},{"role":"user","content":"看屏幕"}]});
+    for i in 1..=3 {
+        let resp = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+            "type":"function","id":format!("u{i}"),"function":{"name":"ui_observe","arguments":json!({"include_screenshot": i % 2 == 0}).to_string()}
+        }]}}]});
+        let step = if state.is_null() {
+            db.run(json!({"op":"harness_step","api":"chat","response":resp}))
+        } else {
+            db.run(json!({"op":"harness_step","api":"chat","response":resp,"state":state}))
+        };
+        let app = db.run(json!({
+            "op":"harness_append","api":"chat","request":req,"state":step["state"],
+            "items":step["items"],"callId":format!("u{i}"),"name":"ui_observe",
+            "receipt":{"package":"com.demo","screen_hash":"same_hash_123","nodes":[]}
+        }));
+        state = app["state"].clone();
+        req = app["request"].clone();
+        assert_eq!(app["forceText"], i == 3);
+    }
+    assert_eq!(req["tool_choice"], "none");
+}

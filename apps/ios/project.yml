@@ -20,6 +20,9 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "16"
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "在你指定的日期范围内查找照片并显示本机预览。只有你选择并确认后才删除。"
+        INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription: "仅在你要求查询或创建日程时访问手机日历。"
+        INFOPLIST_KEY_NSRemindersFullAccessUsageDescription: "仅在你要求添加提醒事项时访问提醒列表。"
+        INFOPLIST_KEY_NSContactsUsageDescription: "仅在你要求按姓名查找联系人时只读查询。"
         INFOPLIST_KEY_CFBundleDisplayName: Suyori
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES

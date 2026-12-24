@@ -1,9 +1,13 @@
 package dev.mobileagent
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -30,14 +34,34 @@ import androidx.compose.ui.unit.dp
 internal val accent = Color(0xFF3262ED)
 internal val paper = Color(0xFFFAFAFA)
 class MainActivity : ComponentActivity() {
+    private val store: Workspace by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleShareIntent(intent)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = accent, background = paper)) {
-                Surface(color = paper) { Home() }
+                Surface(color = paper) { Home(store) }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        store.receiveSharedContent(sharedText, listOfNotNull(streamUri))
     }
 }
 
@@ -87,8 +111,18 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
                 Spacer(Modifier.height(14.dp))
                 Provider.entries.forEach { item ->
                     val configured = item in store.configured
-                    ServiceRow(item.label.take(1), if (item == Provider.OPENAI) accent else Color(0xFF4066E8),
-                        item.label, if (configured) store.models.getValue(item) else if (item == Provider.OPENAI) "OpenAI API" else "DeepSeek API",
+                    val color = when (item) {
+                        Provider.OPENAI -> accent
+                        Provider.DEEPSEEK -> Color(0xFF4066E8)
+                        Provider.CUSTOM -> Color(0xFF1F7A5A)
+                    }
+                    val desc = if (configured) store.models.getValue(item) else when (item) {
+                        Provider.OPENAI -> "OpenAI API"
+                        Provider.DEEPSEEK -> "DeepSeek API"
+                        Provider.CUSTOM -> "OpenAI 兼容端点（HTTPS）"
+                    }
+                    ServiceRow(item.label.take(1), color,
+                        item.label, desc,
                         if (!configured) "＋ 添加" else if (store.selected == item) "使用中" else "切换",
                         { if (configured) applyChange { it.select(item) } else editing = item },
                         if (configured) ({ editing = item }) else null)
@@ -96,19 +130,31 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
                 }
             } else {
                 var draft by remember(provider) { mutableStateOf("") }
+                var customUrl by remember(provider) { mutableStateOf(store.customBaseUrl) }
                 var deleting by remember { mutableStateOf(false) }
                 val token = draft.trim()
                 val current = store.models.getValue(provider)
                 var model by remember(provider, token) { mutableStateOf(current) }
                 var choosing by remember { mutableStateOf(false) }
                 val focus = LocalFocusManager.current
-                val usable = if (token.isEmpty()) saved else token.all { it in '!'..'~' }
+                val urlValid = provider != Provider.CUSTOM || customUrl.trim().startsWith("https://")
+                val usable = urlValid && (if (token.isEmpty()) saved else token.all { it in '!'..'~' })
                 Spacer(Modifier.height(10.dp))
+                if (provider == Provider.CUSTOM) {
+                    OutlinedTextField(customUrl, { customUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Base URL（如 https://openrouter.ai/api/v1）") })
+                    Spacer(Modifier.height(8.dp))
+                }
                 OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text(if (saved) "已保存 API Key，留空沿用" else "API Key") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
                 TextButton(onClick = { uri.openUri(provider.keyPage) }) { Text("获取 API Key ↗") }
+                if (provider == Provider.CUSTOM) {
+                    OutlinedTextField(model, { model = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("模型 ID（可手填或下方拉取）") })
+                    Spacer(Modifier.height(8.dp))
+                }
                 Surface(shape = RoundedCornerShape(16.dp), color = paper) {
                     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
@@ -122,17 +168,20 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
                         }, enabled = usable && !store.busy) { Text("获取可用模型") }
                     }
                 }
-                if (choosing) ModelPicker(store, provider, token, model, { choosing = false }) {
+                if (choosing) ModelPicker(store, provider, token, if (provider == Provider.CUSTOM) customUrl.trim() else null, model, { choosing = false }) {
                     model = it
                     choosing = false
                 }
                 Spacer(Modifier.height(12.dp))
-                Text(if (provider == Provider.OPENAI) "使用 OpenAI API，费用与 ChatGPT 订阅分开计算。"
-                    else "使用 DeepSeek API，按用量计费。", color = Color.DarkGray)
+                Text(when (provider) {
+                    Provider.OPENAI -> "使用 OpenAI API，费用与 ChatGPT 订阅分开计算。"
+                    Provider.DEEPSEEK -> "使用 DeepSeek API，按用量计费。"
+                    Provider.CUSTOM -> "连接兼容 OpenAI Chat Completions 协议的公网 HTTPS 服务。"
+                }, color = Color.DarkGray)
                 Text("密钥加密保存在本机，用于获取模型和提交任务。", color = Color.DarkGray)
                 Spacer(Modifier.height(24.dp))
-                Button({ applyChange { it.save(provider, token, model) } }, Modifier.fillMaxWidth(),
-                    enabled = !store.busy && usable && (token.isNotEmpty() || model != current)) { Text("保存并使用") }
+                Button({ applyChange { it.save(provider, token, model.trim(), if (provider == Provider.CUSTOM) customUrl.trim() else null) } }, Modifier.fillMaxWidth(),
+                    enabled = !store.busy && usable && validModelId(model.trim()) && (token.isNotEmpty() || model.trim() != current || (provider == Provider.CUSTOM && customUrl.trim() != store.customBaseUrl))) { Text("保存并使用") }
                 if (saved) TextButton({ deleting = true }, Modifier.fillMaxWidth()) {
                     Text("移除配置", color = MaterialTheme.colorScheme.error)
                 }
@@ -147,7 +196,7 @@ internal fun Settings(store: Workspace, close: () -> Unit) {
 }
 
 @Composable
-private fun ModelPicker(store: Workspace, provider: Provider, token: String, selected: String,
+private fun ModelPicker(store: Workspace, provider: Provider, token: String, customBaseUrl: String?, selected: String,
                         close: () -> Unit, choose: (String) -> Unit) {
     var query by remember { mutableStateOf("") }
     var models by remember { mutableStateOf<List<String>?>(null) }
@@ -157,7 +206,7 @@ private fun ModelPicker(store: Workspace, provider: Provider, token: String, sel
         models = null
         message = null
         try {
-            models = store.loadModels(provider, token).sortedByDescending { it == selected }
+            models = store.loadModels(provider, token, customBaseUrl).sortedByDescending { it == selected }
         } catch (e: CancellationException) {
             throw e
         } catch (e: ServiceError) {

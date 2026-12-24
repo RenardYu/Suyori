@@ -28,6 +28,9 @@ fn record(r: &Row<'_>) -> rusqlite::Result<Value> {
         "options": r.get::<_,Option<String>>("options")?
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
             .unwrap_or_default(),
+        "plan": r.get::<_,Option<String>>("plan_json")?
+            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .unwrap_or_default(),
         "photoCount": r.get::<_,bool>("photo_count")?,
         "provider": r.get::<_,Option<String>>("provider")?
     }))
@@ -40,7 +43,7 @@ pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
            SELECT conversation AS thread, max(id) AS last_id
            FROM tasks GROUP BY conversation ORDER BY last_id DESC LIMIT 30
          )
-         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,t.provider,t.photo_count,t.options,t.activity,
+         SELECT t.id,t.goal,t.model,t.status,t.created_at,t.failure,t.kind,coalesce(t.provider_ext,t.provider) AS provider,t.photo_count,t.options,t.activity,t.plan_json,
                 coalesce(t.draft,t.artifact,t.preview,'') AS body, recent.thread, root.goal AS title
          FROM recent JOIN tasks t ON t.id=recent.last_id JOIN tasks root ON root.id=recent.thread
          ORDER BY t.id DESC",
@@ -52,7 +55,7 @@ pub fn recent(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Value>> {
 // 历史展示与模型上下文分开分页，失败和取消仍可在本机查看。
 pub fn earlier(tx: &Transaction<'_>, thread: i64, before: i64) -> rusqlite::Result<Vec<Value>> {
     let mut query = tx.prepare(
-        "SELECT id,goal,model,status,created_at,failure,kind,provider,photo_count,options,activity,
+        "SELECT id,goal,model,status,created_at,failure,kind,coalesce(provider_ext,provider) AS provider,photo_count,options,activity,plan_json,
                 coalesce(artifact,preview,'') AS body, conversation AS thread, goal AS title
          FROM tasks WHERE conversation=? AND id<?
          ORDER BY id DESC LIMIT 30",
@@ -105,7 +108,7 @@ pub fn raw_turns(
     // 只按联网轮次绑定服务，离线内容和本机相册统计永不参与云端上下文。
     let allowed = tx
         .query_row(
-            "SELECT CASE WHEN provider IS NULL THEN model=? ELSE provider=? END
+            "SELECT CASE WHEN coalesce(provider_ext, provider) IS NULL THEN model=? ELSE coalesce(provider_ext, provider)=? END
              FROM tasks WHERE conversation=? AND model<>'' ORDER BY id DESC LIMIT 1",
             (model, provider, thread),
             |r| r.get::<_, bool>(0),
@@ -175,7 +178,7 @@ pub fn summary_for_logs(
     };
     let mut out = if let Some(tid) = thread {
         let mut stmt = tx.prepare(
-            "SELECT id, conversation AS thread, created_at, provider, model, status, failure, goal,
+            "SELECT id, conversation AS thread, created_at, coalesce(provider_ext, provider) AS provider, model, status, failure, goal,
                     coalesce(draft,artifact,preview,'') AS body, activity
              FROM tasks WHERE conversation=? ORDER BY id DESC LIMIT ?",
         )?;
@@ -185,7 +188,7 @@ pub fn summary_for_logs(
         collected
     } else {
         let mut stmt = tx.prepare(
-            "SELECT id, conversation AS thread, created_at, provider, model, status, failure, goal,
+            "SELECT id, conversation AS thread, created_at, coalesce(provider_ext, provider) AS provider, model, status, failure, goal,
                     coalesce(draft,artifact,preview,'') AS body, activity
              FROM tasks ORDER BY id DESC LIMIT ?",
         )?;

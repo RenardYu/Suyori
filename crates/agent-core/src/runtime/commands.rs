@@ -1,7 +1,7 @@
-use crate::harness::{self, session, telemetry};
+use crate::harness::{self, context, gui_guard, mcp, sandbox, session, skills, telemetry};
 use crate::protocol::{provider, stream};
 use crate::runtime::messages;
-use crate::storage::{conversations, diagnostics, migrations};
+use crate::storage::{conversations, diagnostics, memory, migrations, undo};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,6 +69,86 @@ enum Command {
         #[serde(default = "default_log_limit")]
         limit: usize,
     },
+    SetPlan {
+        id: i64,
+        steps: Vec<Value>,
+    },
+    RecordUndo {
+        #[serde(default)]
+        task: Option<i64>,
+        #[serde(default)]
+        thread: Option<i64>,
+        scope: String,
+        action: String,
+        path: String,
+        #[serde(default)]
+        target_path: Option<String>,
+        #[serde(default)]
+        backup_key: Option<String>,
+    },
+    MarkUndone {
+        id: i64,
+    },
+    ListUndo {
+        #[serde(default)]
+        thread: Option<i64>,
+        #[serde(default = "default_undo_limit")]
+        limit: usize,
+    },
+    ListMemories {},
+    UpsertMemory {
+        key: String,
+        content: String,
+        #[serde(default = "default_mem_kind")]
+        kind: String,
+        #[serde(default)]
+        thread: Option<i64>,
+    },
+    DeleteMemory {
+        key: String,
+    },
+    CompactThread {
+        thread: i64,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    ContextStats {
+        thread: i64,
+    },
+    ListSkills {},
+    LoadSkill {
+        name: String,
+    },
+    UpsertSkill {
+        name: String,
+        description: String,
+        #[serde(default)]
+        triggers: String,
+        body: String,
+    },
+    DeleteSkill {
+        name: String,
+    },
+    ListMcpServers {},
+    UpsertMcpServer {
+        name: String,
+        url: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        tools: Value,
+    },
+    DeleteMcpServer {
+        name: String,
+    },
+}
+
+fn default_mem_kind() -> String {
+    "user_rule".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_level() -> String {
@@ -77,6 +157,10 @@ fn default_level() -> String {
 
 fn default_log_limit() -> usize {
     300
+}
+
+fn default_undo_limit() -> usize {
+    50
 }
 
 fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
@@ -216,6 +300,8 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
                 [],
             )?;
             diagnostics::clear_old(&tx)?;
+            undo::clear_all(&tx)?;
+            memory::clear_compactions(&tx)?;
             1
         }
         Command::LogEvent {
@@ -261,6 +347,220 @@ fn apply(db: &mut Connection, command: Command) -> rusqlite::Result<Value> {
                 "events": events,
                 "tasks": tasks,
             }));
+        }
+        Command::SetPlan { id, steps } => {
+            if steps.is_empty() || steps.len() > 12 {
+                return Ok(json!({"error": "计划步骤数量无效"}));
+            }
+            let encoded = json!(steps).to_string();
+            if encoded.len() > 8192 {
+                return Ok(json!({"error": "计划内容过长"}));
+            }
+            let rows = tx.execute(
+                "UPDATE tasks SET plan_json=? WHERE id=? AND status='planning' AND agent=1",
+                rusqlite::params![encoded, id],
+            )?;
+            if rows != 1 {
+                return Ok(json!({"error": "任务状态已变化"}));
+            }
+            tx.commit()?;
+            return Ok(json!({"v": 1, "recorded": true}));
+        }
+        Command::RecordUndo {
+            task,
+            thread,
+            scope,
+            action,
+            path,
+            target_path,
+            backup_key,
+        } => {
+            let resolved_thread = match (thread, task) {
+                (Some(t), _) => Some(t),
+                (None, Some(id)) => conversations::thread_of(&tx, id)?,
+                (None, None) => None,
+            };
+            let undo_id = undo::record(
+                &tx,
+                undo::UndoInput {
+                    task_id: task,
+                    thread_id: resolved_thread,
+                    scope: &scope,
+                    op: &action,
+                    path: &path,
+                    target_path: target_path.as_deref(),
+                    backup_key: backup_key.as_deref(),
+                },
+            )?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "id": undo_id}));
+        }
+        Command::MarkUndone { id } => {
+            let updated = undo::mark_undone(&tx, id)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "undone": updated}));
+        }
+        Command::ListUndo { thread, limit } => {
+            let items = undo::list(&tx, thread, limit)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "items": items}));
+        }
+        Command::ListMemories {} => {
+            let items = memory::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "items": items}));
+        }
+        Command::UpsertMemory {
+            key,
+            content,
+            kind,
+            thread,
+        } => {
+            let ok = memory::upsert(&tx, &kind, &key, &content, thread)?;
+            if !ok {
+                return Ok(json!({"error": "记忆键或内容无效"}));
+            }
+            let items = memory::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "saved": true, "items": items}));
+        }
+        Command::DeleteMemory { key } => {
+            let deleted = memory::delete(&tx, &key)?;
+            let items = memory::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "deleted": deleted, "items": items}));
+        }
+        Command::CompactThread { thread, summary } => {
+            let mut stmt = tx.prepare(
+                "SELECT id, goal, coalesce(artifact,draft) || coalesce(char(10) || options,'') AS reply, activity
+                 FROM tasks WHERE conversation=? AND model<>'' AND photo_count=0 AND status IN ('saved','review')
+                 ORDER BY id ASC",
+            )?;
+            let turns: Vec<conversations::StoredTurn> = stmt
+                .query_map([thread], |r| {
+                    Ok(conversations::StoredTurn {
+                        id: r.get(0)?,
+                        goal: r.get(1)?,
+                        reply: r.get(2)?,
+                        activity_labels: Vec::new(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let Some(last) = turns.last() else {
+                return Ok(json!({"error": "当前会话没有可压缩的历史记录"}));
+            };
+            let text = summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| context::build_extractive_summary(&turns));
+            memory::save_compaction(&tx, thread, last.id, &text, turns.len())?;
+            let _ = diagnostics::record(
+                &tx,
+                Some(thread),
+                None,
+                "context",
+                "info",
+                &format!("已压缩会话前 {} 轮上下文", turns.len()),
+                json!({"coveredTurns": turns.len(), "summaryBytes": text.len()}),
+            );
+            tx.commit()?;
+            return Ok(json!({
+                "v": 1,
+                "compacted": true,
+                "coveredTurns": turns.len(),
+                "summaryBytes": text.len(),
+            }));
+        }
+        Command::ContextStats { thread } => {
+            let mut stmt = tx.prepare(
+                "SELECT id, length(goal) + length(coalesce(artifact,draft,''))
+                 FROM tasks WHERE conversation=? AND model<>'' AND photo_count=0 AND status IN ('saved','review')
+                 ORDER BY id ASC",
+            )?;
+            let rows: Vec<(i64, usize)> = stmt
+                .query_map([thread], |r| {
+                    Ok((r.get(0)?, usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let comp = memory::latest_compaction(&tx, thread)?;
+            let up_to = comp.as_ref().map_or(0, |c| c.up_to_task_id);
+            let active_bytes: usize = rows
+                .iter()
+                .filter(|(id, _)| *id > up_to)
+                .map(|(_, b)| *b)
+                .sum::<usize>()
+                + comp.as_ref().map_or(0, |c| c.summary.len());
+            let ratio = (active_bytes as f64 / context::TOTAL_CONTEXT_BUDGET as f64).min(1.0);
+            tx.commit()?;
+            return Ok(json!({
+                "v": 1,
+                "rawTurns": rows.len(),
+                "activeBytes": active_bytes,
+                "budgetBytes": context::TOTAL_CONTEXT_BUDGET,
+                "usageRatio": ratio,
+                "hasCompaction": comp.is_some(),
+                "compactRecommended": ratio >= 0.65,
+            }));
+        }
+        Command::ListSkills {} => {
+            let items = skills::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "items": items}));
+        }
+        Command::LoadSkill { name } => {
+            let skill = skills::load(&tx, &name)?;
+            tx.commit()?;
+            return match skill {
+                Some(s) => Ok(json!({"v": 1, "skill": s})),
+                None => Ok(json!({"error": "未找到该技能"})),
+            };
+        }
+        Command::UpsertSkill {
+            name,
+            description,
+            triggers,
+            body,
+        } => {
+            if !skills::upsert(&tx, &name, &description, &triggers, &body)? {
+                return Ok(json!({"error": "技能名称或内容无效（不可覆盖内置技能）"}));
+            }
+            let items = skills::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "saved": true, "items": items}));
+        }
+        Command::DeleteSkill { name } => {
+            let deleted = skills::delete(&tx, &name)?;
+            let items = skills::list(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "deleted": deleted, "items": items}));
+        }
+        Command::ListMcpServers {} => {
+            let items = mcp::list_servers(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "items": items}));
+        }
+        Command::UpsertMcpServer {
+            name,
+            url,
+            enabled,
+            tools,
+        } => {
+            if !mcp::upsert_server(&tx, &name, &url, enabled, &tools)? {
+                return Ok(json!({"error": "MCP 服务名称或公网 HTTPS 地址无效"}));
+            }
+            let items = mcp::list_servers(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "saved": true, "items": items}));
+        }
+        Command::DeleteMcpServer { name } => {
+            let deleted = mcp::delete_server(&tx, &name)?;
+            let items = mcp::list_servers(&tx)?;
+            tx.commit()?;
+            return Ok(json!({"v": 1, "deleted": deleted, "items": items}));
         }
     };
     if changed != 1 {
@@ -318,6 +618,48 @@ pub fn dispatch(path: &str, input: &str) -> String {
                 .and_then(session::append_tool_result)
                 .map(|out| out.to_string())
                 .unwrap_or_else(|| error("工具回执拼装失败"));
+        }
+        Some("harness_append_batch") => {
+            data.remove("op");
+            return serde_json::from_value::<session::AppendBatchInput>(Value::Object(data))
+                .ok()
+                .and_then(session::append_batch)
+                .map(|out| out.to_string())
+                .unwrap_or_else(|| error("批次工具回执拼装失败"));
+        }
+        Some("run_data_query") => {
+            let rows_raw = data.get("rows_json").and_then(Value::as_str).unwrap_or("");
+            let sql = data.get("sql").and_then(Value::as_str).unwrap_or("");
+            let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(rows_raw) else {
+                return error("rows_json 必须是合法的 JSON 对象数组");
+            };
+            return match sandbox::run_data_query(&rows, sql) {
+                Ok(out) => out.to_string(),
+                Err(msg) => error(msg),
+            };
+        }
+        Some("check_gui_screen") => {
+            let pkg = data.get("package").and_then(Value::as_str).unwrap_or("");
+            let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
+            let reason = gui_guard::sensitive_screen_reason(pkg, summary);
+            return json!({
+                "v": 1,
+                "blocked": reason.is_some(),
+                "reason": reason.unwrap_or(""),
+            })
+            .to_string();
+        }
+        Some("mcp_rpc_request") => {
+            let tool = data.get("tool").and_then(Value::as_str).unwrap_or("");
+            let args_raw = data
+                .get("arguments_json")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let id = data.get("id").and_then(Value::as_u64).unwrap_or(1);
+            let Ok(args_val) = serde_json::from_str::<Value>(args_raw) else {
+                return error("MCP 参数 JSON 无效");
+            };
+            return mcp::build_call_rpc(id, tool, &args_val).to_string();
         }
         _ => {}
     }

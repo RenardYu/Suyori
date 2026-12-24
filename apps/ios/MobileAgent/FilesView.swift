@@ -90,14 +90,15 @@ struct FileApproval: View {
 
     private var accept: String {
         switch prompt.action {
-        case .list, .search: "发送结果"
-        case .read: "发送正文"
+        case .list, .search, .grep, .metadata, .duplicates, .breakdown: "发送结果"
+        case .read, .readDoc: "发送正文"
         case .create: "新建文件"
         case .folder: "新建文件夹"
         case .move: "确认移动"
         case .edit: "应用修改"
         case .overwrite: "覆盖文件"
         case .delete: "确认删除"
+        case .batch: "批量执行"
         case .open: "打开文件"
         }
     }
@@ -118,10 +119,13 @@ struct FileApproval: View {
             Text(prompt.label + "？").font(.headline)
             Text("工作区  " + prompt.folder.location).font(.footnote).foregroundStyle(.secondary)
             switch prompt.action {
-            case .list, .search, .read:
+            case .list, .search, .grep, .read, .readDoc, .metadata, .duplicates, .breakdown:
                 if !prompt.path.isEmpty { line("位置", prompt.path) }
-                Text("将" + (prompt.action == .read ? "文件正文（最多 64 KiB）" : "名称、大小和修改时间") +
+                Text("将" + (prompt.action == .read || prompt.action == .readDoc ? "文件正文/解析文字" : "检索或元数据汇总") +
                      "发送给 " + prompt.provider.label + " 继续处理。").font(.footnote)
+            case .batch:
+                Text("将依次执行 \(prompt.batchOps.count) 项文件操作：").font(.footnote)
+                preview(prompt.batchOps.prefix(10).map { "• \($0.op) \($0.path)" + ($0.to.isEmpty ? "" : " → \($0.to)") }.joined(separator: "\n"))
             case .create:
                 line("新建", prompt.path)
                 preview(prompt.content)
@@ -155,10 +159,14 @@ struct FileApproval: View {
                 Text(prompt.review?.directory == true ? "将删除这个空文件夹，可能无法恢复。" : "删除后可能无法恢复。")
                     .font(.footnote).foregroundStyle(.red)
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Button(accept) { store.resolve(prompt, allow: true) }
                     .buttonStyle(.borderedProminent)
-                    .tint(prompt.action == .delete || prompt.action == .overwrite || prompt.action == .edit ? .red : accent)
+                    .tint(prompt.action == .delete || prompt.action == .overwrite || prompt.action == .edit || prompt.action == .batch ? .red : accent)
+                if !prompt.action.alwaysConfirm {
+                    Button("本会话允许") { store.resolve(prompt, allow: true, rememberSession: true) }
+                        .foregroundStyle(accent)
+                }
                 Button(prompt.action == .open ? "不打开" : (prompt.action.writes ? "不" + prompt.action.verb : "不发送")) {
                     store.resolve(prompt, allow: false)
                 }.foregroundStyle(.secondary)

@@ -36,7 +36,7 @@ internal fun validModelId(id: String) = id.length in 1..100 && id.all { it in '!
 private val nonChat = listOf("embedding", "moderation", "whisper", "dall-e", "tts", "transcribe",
     "realtime", "gpt-live-", "davinci", "babbage", "instruct", "audio", "image", "sora", "search-preview", "deep-research", "codex", "computer-use")
 
-internal suspend fun fetchModels(provider: Provider, get: suspend (URL) -> JSONObject): List<String> {
+internal suspend fun fetchModels(provider: Provider, customBaseUrl: String? = null, get: suspend (URL) -> JSONObject): List<String> {
     val ids = linkedSetOf<String>()
     val cursors = mutableSetOf<String>()
     var cursor: String? = null
@@ -46,7 +46,7 @@ internal suspend fun fetchModels(provider: Provider, get: suspend (URL) -> JSONO
         val query = if (provider == Provider.OPENAI) {
             "?limit=500" + (cursor?.let { "&after=" + URLEncoder.encode(it, "UTF-8") } ?: "")
         } else ""
-        val page = get(URL(provider.modelsUrl + query))
+        val page = get(URL(provider.modelsUrl(customBaseUrl) + query))
         val rows = page.getJSONArray("data")
         for (index in 0 until rows.length()) {
             val row = rows.optJSONObject(index) ?: continue

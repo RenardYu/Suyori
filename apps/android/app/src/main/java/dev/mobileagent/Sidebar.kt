@@ -101,13 +101,23 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                 placeholder = { Text("搜索最近 30 条") }, shape = CircleShape, singleLine = true)
             LazyColumn(Modifier.weight(1f).padding(top = 16.dp)) {
                 if (!search) {
-                    items(listOf("模型配置" to Panel.MODELS, "操作权限" to Panel.ACCESS, "诊断日志" to Panel.LOGS)) { (label, panel) ->
-                        Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                    items(listOf(
+                        "模型配置" to Panel.MODELS,
+                        "操作权限" to Panel.ACCESS,
+                        "记忆与规则" to Panel.MEMORY,
+                        "技能与 MCP" to Panel.SKILLS,
+                        "高级实验室" to Panel.LAB,
+                        "诊断日志" to Panel.LOGS
+                    )) { (label, panel) ->
+                        Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(label)
-                            Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 17.sp, color = ink)
+                            Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 16.sp, color = ink)
                             Text(when (panel) {
                                 Panel.MODELS -> store.effective?.label ?: "选择模型"
                                 Panel.ACCESS -> store.mode.label
+                                Panel.MEMORY -> "管理"
+                                Panel.SKILLS -> "扩展"
+                                Panel.LAB -> if (store.guiAgentEnabled) "已启用" else "关闭"
                                 else -> "导出"
                             }, color = quiet, fontSize = 13.sp)
                         }

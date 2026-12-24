@@ -411,15 +411,58 @@ internal abstract class AgentRoot(val title: String) {
     abstract fun edit(snapshot: FileSnapshot, oldText: String, newText: String): JSONObject
     abstract fun delete(snapshot: FileSnapshot): JSONObject
     abstract fun open(context: Context, path: String): JSONObject
+    open suspend fun grep(path: String, pattern: String, useRegex: Boolean, caseSensitive: Boolean,
+                          fileGlob: String, maxMatches: Int): JSONObject = throw FileError("unsupported")
+    open fun readDocument(path: String, page: Int, maxChars: Int): JSONObject = throw FileError("unsupported")
+    open fun mediaMetadata(path: String): JSONObject = throw FileError("unsupported")
+    open suspend fun findDuplicates(path: String, kind: FileKind, minSizeBytes: Long, limit: Int): JSONObject =
+        throw FileError("unsupported")
+    open suspend fun storageBreakdown(path: String, topN: Int): JSONObject = throw FileError("unsupported")
+    open fun backupForUndo(context: Context, scope: Scope, action: DeviceAction.Write, snapshot: FileSnapshot?): String? = null
+    open fun batchOps(context: Context, scope: Scope, ops: List<DeviceAction.BatchOp>): Pair<JSONObject, String?> {
+        val results = JSONArray()
+        var succeeded = 0
+        var failed = 0
+        for (op in ops) {
+            val res = runCatching {
+                when (op.op) {
+                    "make_folder" -> mkdir(op.path)
+                    "move_file" -> move(op.path, op.to)
+                    "create_text_file" -> create(op.path, op.content)
+                    "delete_file" -> delete(snapshot(op.path, false))
+                    else -> JSONObject().put("error", "invalid")
+                }
+            }.getOrElse { e -> JSONObject().put("error", if (e is FileError) e.code else "unavailable") }
+            if (res.has("error")) failed++ else succeeded++
+            res.put("op", op.op).put("path", op.path)
+            if (op.to.isNotEmpty()) res.put("to", op.to)
+            results.put(res)
+        }
+        val out = JSONObject()
+            .put("status", if (failed == 0) "batch_done" else "batch_partial")
+            .put("total", ops.size)
+            .put("succeeded", succeeded)
+            .put("failed", failed)
+            .put("results", results)
+        return out to null
+    }
 
     suspend fun run(context: Context, action: DeviceAction.Files, snapshot: FileSnapshot?): JSONObject {
-        val root = action is DeviceAction.ListFiles || action is DeviceAction.FindFiles
+        val root = action is DeviceAction.ListFiles || action is DeviceAction.FindFiles ||
+            action is DeviceAction.GrepFiles || action is DeviceAction.FindDuplicates ||
+            action is DeviceAction.StorageBreakdown || action is DeviceAction.BatchFileOps
         if (!validPath(action.path, root)) throw FileError("invalid")
         return when (action) {
             is DeviceAction.ListFiles -> list(action.path, action.kind, action.sort, action.order, action.offset, action.limit)
             is DeviceAction.FindFiles -> search(action.path, action.query, action.kind, action.modifiedWithinDays,
                 action.sort, action.offset, action.limit)
+            is DeviceAction.GrepFiles -> grep(action.path, action.pattern, action.regex, action.caseSensitive,
+                action.fileGlob, action.maxMatches)
             is DeviceAction.ReadFile -> read(action.path, action.startLine, action.maxLines)
+            is DeviceAction.ReadDocument -> readDocument(action.path, action.page, action.maxChars)
+            is DeviceAction.MediaMetadata -> mediaMetadata(action.path)
+            is DeviceAction.FindDuplicates -> findDuplicates(action.path, action.kind, action.minSizeBytes, action.limit)
+            is DeviceAction.StorageBreakdown -> storageBreakdown(action.path, action.topN)
             is DeviceAction.CreateFile -> {
                 if (action.content.toByteArray().size > TEXT_LIMIT) throw FileError("too_large")
                 create(action.path, action.content)
@@ -447,6 +490,7 @@ internal abstract class AgentRoot(val title: String) {
                 check(target.path == action.path)
                 delete(target)
             }
+            is DeviceAction.BatchFileOps -> batchOps(context, action.scope, action.operations).first
             is DeviceAction.OpenFile -> open(context, action.path)
         }
     }
@@ -608,6 +652,133 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         val (data, truncated) = readLimited { file.inputStream() }
         val text = decodeText(data, truncated)
         return formatLinesPage(path, text, file.length(), truncated, startLine, maxLines)
+    }
+
+    override suspend fun grep(path: String, pattern: String, useRegex: Boolean, caseSensitive: Boolean,
+                              fileGlob: String, maxMatches: Int): JSONObject {
+        val start = resolve(path)
+        requireDirectory(start)
+        return DocumentTools.grepDirectory(
+            start, path, ::relative, ::visible, ::directory, ::regular,
+            pattern, useRegex, caseSensitive, fileGlob, maxMatches, shared
+        )
+    }
+
+    override fun readDocument(path: String, page: Int, maxChars: Int): JSONObject {
+        val file = resolve(path)
+        if (!regular(file)) throw FileError(if (directory(file)) "unsupported" else "not_found")
+        return DocumentTools.readDocument(file, path, page, maxChars)
+    }
+
+    override fun mediaMetadata(path: String): JSONObject {
+        val file = resolve(path)
+        if (!regular(file)) throw FileError(if (directory(file)) "unsupported" else "not_found")
+        return DocumentTools.inspectMediaMetadata(file, path)
+    }
+
+    override suspend fun findDuplicates(path: String, kind: FileKind, minSizeBytes: Long, limit: Int): JSONObject {
+        val start = resolve(path)
+        requireDirectory(start)
+        return DocumentTools.findDuplicates(
+            start, path, ::relative, ::visible, ::directory, ::regular, kind, minSizeBytes, limit, shared
+        )
+    }
+
+    override suspend fun storageBreakdown(path: String, topN: Int): JSONObject {
+        val start = resolve(path)
+        requireDirectory(start)
+        return DocumentTools.storageBreakdown(
+            start, path, ::relative, ::visible, ::directory, ::regular, topN, shared
+        )
+    }
+
+    override fun backupForUndo(context: Context, scope: Scope, action: DeviceAction.Write, snapshot: FileSnapshot?): String? {
+        return runCatching {
+            val (key, dir) = UndoManager.newSessionDir(context)
+            val entries = JSONArray()
+            val entry = JSONObject().put("path", action.path)
+            when (action) {
+                is DeviceAction.CreateFile -> entry.put("op", "create_text_file")
+                is DeviceAction.MakeFolder -> entry.put("op", "make_folder")
+                is DeviceAction.Move -> entry.put("op", "move_file").put("to", action.to)
+                is DeviceAction.EditFile -> {
+                    val bak = UndoManager.saveTextBackup(dir, 0, checkNotNull(snapshot?.original))
+                    entry.put("op", "edit_text_file").put("backup", bak)
+                }
+                is DeviceAction.Overwrite -> {
+                    val bak = UndoManager.saveTextBackup(dir, 0, checkNotNull(snapshot?.original))
+                    entry.put("op", "overwrite_text_file").put("backup", bak)
+                }
+                is DeviceAction.Delete -> {
+                    val src = resolve(action.path)
+                    if (src.isDirectory) return null
+                    val bak = UndoManager.saveFileBackup(dir, 0, src) ?: return null
+                    entry.put("op", "delete_file").put("backup", bak)
+                }
+                is DeviceAction.BatchFileOps -> return null
+            }
+            entries.put(entry)
+            UndoManager.saveManifest(dir, scope.key, entries)
+            key
+        }.getOrNull()
+    }
+
+    override fun batchOps(context: Context, scope: Scope, ops: List<DeviceAction.BatchOp>): Pair<JSONObject, String?> {
+        val (backupKey, backupDir) = UndoManager.newSessionDir(context)
+        val undoEntries = JSONArray()
+        val results = JSONArray()
+        var succeeded = 0
+        var failed = 0
+        ops.forEachIndexed { idx, op ->
+            val res = runCatching {
+                when (op.op) {
+                    "make_folder" -> {
+                        val r = mkdir(op.path)
+                        if (!r.has("error")) undoEntries.put(JSONObject().put("op", "make_folder").put("path", op.path))
+                        r
+                    }
+                    "move_file" -> {
+                        val r = move(op.path, op.to)
+                        if (!r.has("error")) undoEntries.put(JSONObject().put("op", "move_file").put("path", op.path).put("to", op.to))
+                        r
+                    }
+                    "create_text_file" -> {
+                        val r = create(op.path, op.content)
+                        if (!r.has("error")) undoEntries.put(JSONObject().put("op", "create_text_file").put("path", op.path))
+                        r
+                    }
+                    "delete_file" -> {
+                        val snap = snapshot(op.path, false)
+                        val bak = if (!snap.directory) UndoManager.saveFileBackup(backupDir, idx, resolve(op.path)) else null
+                        val r = delete(snap)
+                        if (!r.has("error") && bak != null) {
+                            undoEntries.put(JSONObject().put("op", "delete_file").put("path", op.path).put("backup", bak))
+                        }
+                        r
+                    }
+                    else -> JSONObject().put("error", "invalid")
+                }
+            }.getOrElse { e -> JSONObject().put("error", if (e is FileError) e.code else "unavailable") }
+            if (res.has("error")) failed++ else succeeded++
+            res.put("op", op.op).put("path", op.path)
+            if (op.to.isNotEmpty()) res.put("to", op.to)
+            results.put(res)
+        }
+        val finalKey = if (undoEntries.length() > 0) {
+            UndoManager.saveManifest(backupDir, scope.key, undoEntries)
+            backupKey
+        } else {
+            backupDir.deleteRecursively()
+            null
+        }
+        val out = JSONObject()
+            .put("status", if (failed == 0) "batch_done" else "batch_partial")
+            .put("total", ops.size)
+            .put("succeeded", succeeded)
+            .put("failed", failed)
+            .put("undo_available", finalKey != null)
+            .put("results", results)
+        return out to finalKey
     }
 
     override fun snapshot(path: String, text: Boolean): FileSnapshot {
@@ -842,6 +1013,12 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
         val text = decodeText(data, truncated)
         val size = target.size ?: if (truncated) null else data.size.toLong()
         return formatLinesPage(path, text, size, truncated, startLine, maxLines)
+    }
+
+    override fun readDocument(path: String, page: Int, maxChars: Int): JSONObject {
+        val target = locate(path).entry
+        if (target.directory) throw FileError("unsupported")
+        return DocumentTools.readDocumentStream({ resolver.openInputStream(target.uri) }, target.name, path, page, maxChars)
     }
 
     override fun snapshot(path: String, text: Boolean): FileSnapshot {

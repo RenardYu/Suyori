@@ -18,6 +18,8 @@ pub struct LoopState {
     pub force_text: bool,
     pub last_error_tool: String,
     pub consecutive_tool_errors: u8,
+    pub last_screen_hash: String,
+    pub stagnant_ui_steps: u8,
 }
 
 impl LoopState {
@@ -45,9 +47,24 @@ impl LoopState {
     /// 根据工具回执更新熔断状态，返回是否应立即强制下一轮以纯文本结束。
     pub fn observe_receipt(&mut self, name: &str, receipt: &Value) -> bool {
         let err = receipt["error"].as_str().unwrap_or("");
-        if err == "permission_denied" || err == "no_access" {
+        if err == "permission_denied" || err == "no_access" || err == "sensitive_screen_blocked" {
             self.force_text = true;
             return true;
+        }
+        // GUI Agent 界面停滞检测：连续 3 次观察到相同画面哈希强制停止，避免无意义盲点。
+        if name == "ui_observe" {
+            if let Some(hash) = receipt["screen_hash"].as_str().filter(|s| !s.is_empty()) {
+                if self.last_screen_hash == hash {
+                    self.stagnant_ui_steps = self.stagnant_ui_steps.saturating_add(1);
+                } else {
+                    self.last_screen_hash = hash.to_owned();
+                    self.stagnant_ui_steps = 1;
+                }
+                if self.stagnant_ui_steps >= 3 {
+                    self.force_text = true;
+                    return true;
+                }
+            }
         }
         if !err.is_empty() && err != "duplicate_call" {
             if self.last_error_tool == name {

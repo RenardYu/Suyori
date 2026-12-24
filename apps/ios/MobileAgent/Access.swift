@@ -23,12 +23,12 @@ enum AccessMode: String, CaseIterable {
         }
     }
 
-    // 查找和列表可帮我批准；读取、新建、建文件夹和移动仅完全访问自动；覆盖、编辑、删除和打开文件始终确认。
+    // 查找和列表可帮我批准；读取、新建、建文件夹和移动仅完全访问自动；覆盖、编辑、删除、批量和打开文件始终确认。
     func allows(_ action: FileAction) -> Bool {
         switch action {
-        case .list, .search: self != .ask
-        case .read, .create, .folder, .move: self == .full
-        case .overwrite, .edit, .delete, .open: false
+        case .list, .search, .grep, .metadata, .duplicates, .breakdown: self != .ask
+        case .read, .readDoc, .create, .folder, .move: self == .full
+        case .overwrite, .edit, .delete, .batch, .open: false
         }
     }
 }

@@ -15,7 +15,7 @@ struct MobileAgentApp: App {
 }
 
 enum Panel: String, Identifiable {
-    case models, access, files, logs
+    case models, access, files, logs, memory, skills
     var id: String { rawValue }
 }
 
@@ -81,6 +81,8 @@ private struct Home: View {
             case .access: AccessSheet(store: store)
             case .files: FilesView(store: store)
             case .logs: DiagnosticsSheet(store: store)
+            case .memory: MemorySheet(store: store)
+            case .skills: SkillsMcpSheet(store: store)
             }
         }
         .quickLookPreview($store.openedFileURL)

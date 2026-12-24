@@ -1,4 +1,5 @@
 use crate::storage::conversations::StoredTurn;
+use crate::storage::memory::CompactionRecord;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -278,6 +279,55 @@ fn compact_reply(reply: &str, max_bytes: usize, aggressive: bool) -> (String, bo
         joined
     };
     (final_text, true)
+}
+
+/// 生成立即可用的结构化离线摘要（支持零等待 /compact 或模型摘要失败时兜底）。
+pub fn build_extractive_summary(turns: &[StoredTurn]) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!("已压缩早期 {} 轮对话要点：", turns.len())];
+    for (idx, t) in turns.iter().enumerate() {
+        let g = truncate_utf8(t.goal.trim(), 120);
+        let (r, _) = compact_reply(&t.reply, 200, true);
+        lines.push(format!("{}. 问：{} | 答：{}", idx + 1, g, r));
+        if lines.iter().map(String::len).sum::<usize>() > 4000 {
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
+/// 结合非破坏性影子压缩记录（DeepSeek Harness surfaceOp 语义）装配上下文。
+pub fn assemble_with_compaction(
+    turns: &[StoredTurn],
+    compaction: Option<&CompactionRecord>,
+    current_goal: &str,
+    agent: bool,
+) -> AssembledContext {
+    let Some(comp) = compaction else {
+        return assemble(turns, current_goal, agent);
+    };
+    if !agent {
+        return assemble(turns, current_goal, false);
+    }
+    let recent_turns: Vec<StoredTurn> = turns
+        .iter()
+        .filter(|t| t.id > comp.up_to_task_id)
+        .cloned()
+        .collect();
+    let mut assembled = assemble(&recent_turns, current_goal, true);
+    let summary_user = json!({"role": "user", "content": "[历史对话已压缩为摘要供参考]"});
+    let summary_assistant = json!({
+        "role": "assistant",
+        "content": format!("[早期 {} 轮摘要]\n{}", comp.covered_turns, comp.summary)
+    });
+    assembled.messages.insert(0, summary_assistant);
+    assembled.messages.insert(0, summary_user);
+    assembled.telemetry.raw_turns = turns.len();
+    assembled.telemetry.compacted_turns += comp.covered_turns;
+    assembled.telemetry.final_bytes += comp.summary.len();
+    assembled
 }
 
 /// 从持久化轮次动态装配模型上下文（DeepSeek Harness / Codex 风格：单源日志 -> 分层预算派生视图）。

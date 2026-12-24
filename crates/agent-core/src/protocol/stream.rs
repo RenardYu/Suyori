@@ -175,15 +175,22 @@ pub fn receive(tx: &Transaction<'_>, id: i64, seq: u32, frame: &str) -> rusqlite
     Ok(json!({"v":1,"finished":true}))
 }
 
-// 工作模式的每次推理使用独立的内存缓冲。未经校验的工具参数不写入数据库或界面。
+// 工作模式的每次推理使用独立的内存缓冲，支持单轮最多 8 条并行工具调用。未经校验的工具参数不写入数据库或界面。
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+struct PendingCall {
+    index: usize,
+    id: String,
+    name: String,
+    args: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AgentStream {
     seq: u32,
     text: String,
-    name: String,
-    id: String,
-    args: String,
+    calls: Vec<PendingCall>,
     finish: String,
 }
 
@@ -220,13 +227,22 @@ impl Frame {
                 return None;
             }
             let message = match state.finish.as_str() {
-                "stop" if state.name.is_empty() && state.args.is_empty() && state.id.is_empty() => {
-                    json!({"content":state.text})
-                }
-                "tool_calls" if !state.name.is_empty() && !state.id.is_empty() => {
-                    json!({"content":state.text,"tool_calls":[{
-                        "type":"function","id":state.id,"function":{"name":state.name,"arguments":state.args}
-                    }]})
+                "stop" if state.calls.is_empty() => json!({"content":state.text}),
+                "tool_calls" if !state.calls.is_empty() => {
+                    let mut calls = state.calls.clone();
+                    calls.sort_by_key(|c| c.index);
+                    let mut assembled = Vec::with_capacity(calls.len());
+                    for c in calls {
+                        if c.name.is_empty() || c.id.is_empty() {
+                            return None;
+                        }
+                        assembled.push(json!({
+                            "type": "function",
+                            "id": c.id,
+                            "function": {"name": c.name, "arguments": c.args}
+                        }));
+                    }
+                    json!({"content":state.text,"tool_calls":assembled})
                 }
                 _ => return None,
             };
@@ -268,10 +284,10 @@ impl Frame {
             }
             if !delta["tool_calls"].is_null() {
                 let calls = delta["tool_calls"].as_array()?;
-                // DeepSeek 等模型不支持关闭并行调用时，仅保留第一条工具调用（index 0），避免整轮失败。
                 for call in calls {
-                    let index = call["index"].as_u64()?;
-                    if index != 0 {
+                    let index = usize::try_from(call["index"].as_u64()?).ok()?;
+                    // 单轮最多保留前 8 条并行工具调用，超出的忽略以防上下文暴涨。
+                    if index >= 8 {
                         continue;
                     }
                     if let Some(kind) = call["type"].as_str() {
@@ -281,18 +297,27 @@ impl Frame {
                     } else if !call["type"].is_null() {
                         return None;
                     }
+                    let slot = if let Some(pos) = state.calls.iter().position(|c| c.index == index)
+                    {
+                        &mut state.calls[pos]
+                    } else {
+                        state.calls.push(PendingCall {
+                            index,
+                            ..PendingCall::default()
+                        });
+                        state.calls.last_mut().unwrap()
+                    };
                     if let Some(id) = call["id"].as_str() {
                         if !id.is_empty() {
-                            if !state.id.is_empty() && id != state.id {
+                            if !slot.id.is_empty() && id != slot.id {
                                 return None;
                             }
-                            state.id = id.into();
+                            slot.id = id.into();
                         }
                     } else if !call["id"].is_null() {
                         return None;
                     }
-                    for (key, output) in [("name", &mut state.name), ("arguments", &mut state.args)]
-                    {
+                    for (key, output) in [("name", &mut slot.name), ("arguments", &mut slot.args)] {
                         let part = &call["function"][key];
                         if !part.is_null() {
                             output.push_str(part.as_str()?);
@@ -313,10 +338,13 @@ impl Frame {
         if self.api == "chat" {
             state.text.push_str(delta);
         }
+        let total_args: usize = state.calls.iter().map(|c| c.args.len()).sum();
         if state.text.len() > 65536
-            || state.name.len() > 64
-            || state.id.len() > 256
-            || state.args.len() > 200000
+            || total_args > 400_000
+            || state
+                .calls
+                .iter()
+                .any(|c| c.name.len() > 64 || c.id.len() > 256)
         {
             return None;
         }

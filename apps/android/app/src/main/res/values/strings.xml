@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name" translatable="false">Suyori</string>
+    <string name="accessibility_service_desc">仅在用户主动开启 Suyori 高级实验室模式并批准后，用于读取界面语义树与辅助操作，银行/支付/密码/验证码界面自动拦截。</string>
 </resources>

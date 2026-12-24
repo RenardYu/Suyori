@@ -1,4 +1,9 @@
+import AVFoundation
+import CryptoKit
 import Foundation
+import ImageIO
+import PDFKit
+import Vision
 
 struct LocalFolder: Equatable {
     let root: URL
@@ -381,6 +386,46 @@ extension LocalFolder {
                     offset: prompt.offset, limit: prompt.limit
                 )
             }
+        case .grep:
+            let parts = try Self.parts(path, root: true)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .folder else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                return try Self.grep(
+                    url, path: path, pattern: prompt.pattern, regex: prompt.useRegex,
+                    caseSensitive: prompt.caseSensitive, fileGlob: prompt.fileGlob, maxMatches: prompt.maxMatches
+                )
+            }
+        case .readDoc:
+            let parts = try Self.parts(path, root: false)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .file else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                return try Self.readDocument(url, path: path, page: prompt.docPage, maxChars: prompt.maxChars, ocr: prompt.ocr)
+            }
+        case .metadata:
+            let parts = try Self.parts(path, root: false)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .file else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                return Self.inspectMetadata(url, path: path)
+            }
+        case .duplicates:
+            let parts = try Self.parts(path, root: true)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .folder else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                return try Self.findDuplicates(url, path: path, kind: prompt.kind, minSize: prompt.minSizeBytes, limit: prompt.limit)
+            }
+        case .breakdown:
+            let parts = try Self.parts(path, root: true)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .folder else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                return try Self.storageBreakdown(url, path: path, topN: prompt.topN)
+            }
+        case .batch:
+            return try performBatch(prompt.batchOps)
         case .read:
             let parts = try Self.parts(path, root: false)
             return try access { base in
@@ -638,6 +683,342 @@ extension LocalFolder {
         if endIdx < hits.count { body["next_offset"] = endIdx }
         return FileReceipt(body, count: totalMatches)
     }
+
+    private static let textExts: Set<String> = [
+        "txt", "md", "markdown", "json", "csv", "tsv", "xml", "yaml", "yml", "toml", "ini", "log",
+        "html", "htm", "css", "js", "ts", "py", "rs", "kt", "java", "swift", "c", "cpp", "h", "sh", "sql"
+    ]
+
+    private static func matchGlob(_ name: String, _ glob: String) -> Bool {
+        let g = glob.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !g.isEmpty else { return true }
+        var pattern = "^"
+        for ch in g {
+            switch ch {
+            case "*": pattern += ".*"
+            case "?": pattern += "."
+            case ".", "+", "(", ")", "[", "]", "{", "}", "^", "$", "|", "\\": pattern += "\\\(ch)"
+            default: pattern.append(ch)
+            }
+        }
+        pattern += "$"
+        return name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func grep(
+        _ start: URL, path: String, pattern: String, regex: Bool, caseSensitive: Bool,
+        fileGlob: String, maxMatches: Int
+    ) throws -> FileReceipt {
+        let expr: NSRegularExpression?
+        if regex {
+            let opts: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+            expr = try? NSRegularExpression(pattern: pattern, options: opts)
+            guard expr != nil else { throw FileFailure.unsupported }
+        } else {
+            expr = nil
+        }
+        var queue = [(start, path)], idx = 0, scanned = 0, totalMatches = 0, budget = 6000, truncated = false
+        var matches = [[String: Any]]()
+        while idx < queue.count {
+            try Task.checkCancellation()
+            let (dir, prefix) = queue[idx]; idx += 1
+            guard let items = try? list(dir) else { truncated = true; continue }
+            for entry in items {
+                if budget <= 0 { truncated = true; break }
+                budget -= 1
+                let rel = join(prefix, entry.name)
+                guard segments(rel, root: false) != nil else { continue }
+                let childURL = dir.appending(component: entry.name)
+                if entry.directory {
+                    if queue.count < 400 { queue.append((childURL, rel)) } else { truncated = true }
+                    continue
+                }
+                if !fileGlob.isEmpty {
+                    guard matchGlob(entry.name, fileGlob) else { continue }
+                } else {
+                    let ext = (entry.name as NSString).pathExtension.lowercased()
+                    guard ext.isEmpty || textExts.contains(ext) else { continue }
+                }
+                guard entry.size > 0, entry.size <= 2 * 1024 * 1024 else { continue }
+                scanned += 1
+                guard let data = try? Data(contentsOf: childURL), let content = text(data) else { continue }
+                let lines = content.components(separatedBy: "\n")
+                for (i, line) in lines.enumerated() {
+                    let hit: Bool
+                    if let expr {
+                        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                        hit = expr.firstMatch(in: line, range: range) != nil
+                    } else {
+                        hit = line.range(of: pattern, options: caseSensitive ? [] : [.caseInsensitive]) != nil
+                    }
+                    if hit {
+                        totalMatches += 1
+                        if matches.count < maxMatches {
+                            let preview = line.count > 220 ? String(line.prefix(220)) + "…" : line
+                            matches.append(["path": rel, "line": i + 1, "preview": preview])
+                        } else {
+                            truncated = true
+                        }
+                    }
+                }
+            }
+            if budget <= 0 { break }
+        }
+        return FileReceipt([
+            "path": path,
+            "pattern": pattern,
+            "total_matches": totalMatches,
+            "returned": matches.count,
+            "scanned_files": scanned,
+            "truncated": truncated || matches.count < totalMatches,
+            "matches": matches
+        ], count: totalMatches)
+    }
+
+    private static func paginateDoc(path: String, format: String, full: String, page: Int, maxChars: Int) -> FileReceipt {
+        let chars = Array(full)
+        let total = chars.count
+        let totalPages = total == 0 ? 1 : (total + maxChars - 1) / maxChars
+        let start = max(0, (page - 1) * maxChars)
+        let end = min(start + maxChars, total)
+        let slice = start < total ? String(chars[start..<end]) : ""
+        let hasMore = end < total
+        return FileReceipt([
+            "path": path,
+            "format": format,
+            "page": page,
+            "total_pages": totalPages,
+            "total_chars": total,
+            "has_more": hasMore,
+            "truncated": hasMore,
+            "text": slice
+        ])
+    }
+
+    private static func readDocument(_ url: URL, path: String, page: Int, maxChars: Int, ocr: Bool) throws -> FileReceipt {
+        let ext = url.pathExtension.lowercased()
+        let limit = max(200, min(32000, maxChars))
+        if ext == "pdf" {
+            guard let doc = PDFDocument(url: url) else { throw FileFailure.unavailable }
+            var chunks = [String]()
+            for i in 0..<doc.pageCount {
+                if let p = doc.page(at: i)?.string, !p.isEmpty {
+                    chunks.append("--- 第 \(i + 1) 页 ---\n" + p)
+                }
+            }
+            var obj = paginateDoc(path: path, format: "pdf", full: chunks.joined(separator: "\n\n"), page: page, maxChars: limit).rawObject
+            obj["pdf_pages"] = doc.pageCount
+            return FileReceipt(obj)
+        }
+        if kinds["image"]?.contains(ext) == true {
+            guard ocr else {
+                return FileReceipt(["path": path, "format": "image", "text": "", "ocr": false])
+            }
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                throw FileFailure.unavailable
+            }
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try handler.perform([req])
+            let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            return paginateDoc(path: path, format: "image_ocr", full: lines.joined(separator: "\n"), page: page, maxChars: limit)
+        }
+        let (raw, _) = try head(url, textLimit)
+        guard let content = text(trimPartial(raw)) else { throw FileFailure.notText }
+        return paginateDoc(path: path, format: ext.isEmpty ? "text" : ext, full: content, page: page, maxChars: limit)
+    }
+
+    private static func inspectMetadata(_ url: URL, path: String) -> FileReceipt {
+        let ext = url.pathExtension.lowercased()
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        var out: [String: Any] = [
+            "path": path,
+            "name": url.lastPathComponent,
+            "extension": ext,
+            "size": (attrs[.size] as? NSNumber)?.intValue ?? 0
+        ]
+        if let mod = attrs[.modificationDate] as? Date {
+            out["modified"] = stamp.string(from: mod)
+        }
+        if kinds["image"]?.contains(ext) == true {
+            out["kind"] = "image"
+            if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+                if let w = props[kCGImagePropertyPixelWidth] as? Int { out["width"] = w }
+                if let h = props[kCGImagePropertyPixelHeight] as? Int { out["height"] = h }
+            }
+        } else if ext == "pdf" {
+            out["kind"] = "pdf"
+            if let doc = PDFDocument(url: url) { out["pages"] = doc.pageCount }
+        } else if kinds["audio"]?.contains(ext) == true || kinds["video"]?.contains(ext) == true {
+            out["kind"] = kinds["audio"]?.contains(ext) == true ? "audio" : "video"
+            let asset = AVURLAsset(url: url)
+            let dur = CMTimeGetSeconds(asset.duration)
+            if dur.isFinite && dur > 0 { out["duration_ms"] = Int(dur * 1000) }
+        } else {
+            out["kind"] = "file"
+        }
+        return FileReceipt(out)
+    }
+
+    private static func quickHash(_ url: URL, size: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        hasher.update(data: Data(String(size).utf8))
+        let chunk = 65536
+        if size <= chunk * 3 {
+            while let part = try? handle.read(upToCount: chunk), !part.isEmpty {
+                hasher.update(data: part)
+            }
+        } else {
+            for off in [0, max(0, size / 2 - chunk / 2), max(0, size - chunk)] {
+                try? handle.seek(toOffset: UInt64(off))
+                if let part = try? handle.read(upToCount: chunk), !part.isEmpty {
+                    hasher.update(data: part)
+                }
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined().prefix(24).description
+    }
+
+    private static func findDuplicates(_ start: URL, path: String, kind: String, minSize: Int, limit: Int) throws -> FileReceipt {
+        var bySize = [Int: [(URL, String)]]()
+        var queue = [(start, path)], idx = 0, scanned = 0, budget = 10000, truncated = false
+        while idx < queue.count {
+            try Task.checkCancellation()
+            let (dir, prefix) = queue[idx]; idx += 1
+            guard let items = try? list(dir) else { truncated = true; continue }
+            for entry in items {
+                if budget <= 0 { truncated = true; break }
+                budget -= 1
+                let rel = join(prefix, entry.name)
+                guard segments(rel, root: false) != nil else { continue }
+                let childURL = dir.appending(component: entry.name)
+                if entry.directory {
+                    if queue.count < 512 { queue.append((childURL, rel)) } else { truncated = true }
+                    continue
+                }
+                scanned += 1
+                guard matchesKind(entry.name, directory: false, kind: kind), entry.size >= minSize else { continue }
+                bySize[entry.size, default: []].append((childURL, rel))
+            }
+            if budget <= 0 { break }
+        }
+        struct DupGroup { let size: Int; let hash: String; let paths: [String] }
+        var groups = [DupGroup]()
+        for (size, items) in bySize where items.count >= 2 {
+            var byHash = [String: [String]]()
+            for (u, rel) in items {
+                if let h = quickHash(u, size: size) { byHash[h, default: []].append(rel) }
+            }
+            for (h, paths) in byHash where paths.count >= 2 {
+                groups.append(DupGroup(size: size, hash: h, paths: paths.sorted()))
+            }
+        }
+        groups.sort { $0.size * ($0.paths.count - 1) > $1.size * ($1.paths.count - 1) }
+        let reclaimable = groups.reduce(0) { $0 + $1.size * ($1.paths.count - 1) }
+        let listOut: [[String: Any]] = groups.prefix(limit).map {
+            ["size": $0.size, "count": $0.paths.count, "reclaimable_bytes": $0.size * ($0.paths.count - 1),
+             "hash": $0.hash, "paths": $0.paths]
+        }
+        return FileReceipt([
+            "path": path, "scanned": scanned, "total_groups": groups.count,
+            "reclaimable_bytes": reclaimable, "truncated": truncated || groups.count > limit,
+            "groups": listOut
+        ], count: groups.count)
+    }
+
+    private static func storageBreakdown(_ start: URL, path: String, topN: Int) throws -> FileReceipt {
+        var queue = [(start, path, "")], idx = 0, budget = 10000, truncated = false
+        var totalFiles = 0, totalBytes = 0
+        var catBytes = ["audio": 0, "image": 0, "video": 0, "document": 0, "other": 0]
+        var catCounts = ["audio": 0, "image": 0, "video": 0, "document": 0, "other": 0]
+        var folderBytes = [String: Int](), folderCounts = [String: Int]()
+        var largest = [(String, Int)]()
+        while idx < queue.count {
+            try Task.checkCancellation()
+            let (dir, prefix, topBucket) = queue[idx]; idx += 1
+            guard let items = try? list(dir) else { truncated = true; continue }
+            for entry in items {
+                if budget <= 0 { truncated = true; break }
+                budget -= 1
+                let rel = join(prefix, entry.name)
+                guard segments(rel, root: false) != nil else { continue }
+                let bucket = topBucket.isEmpty ? entry.name : topBucket
+                let childURL = dir.appending(component: entry.name)
+                if entry.directory {
+                    if queue.count < 512 { queue.append((childURL, rel, bucket)) } else { truncated = true }
+                    continue
+                }
+                totalFiles += 1; totalBytes += entry.size
+                let cat = matchesKind(entry.name, directory: false, kind: "audio") ? "audio"
+                    : matchesKind(entry.name, directory: false, kind: "image") ? "image"
+                    : matchesKind(entry.name, directory: false, kind: "video") ? "video"
+                    : matchesKind(entry.name, directory: false, kind: "document") ? "document" : "other"
+                catBytes[cat, default: 0] += entry.size
+                catCounts[cat, default: 0] += 1
+                folderBytes[bucket, default: 0] += entry.size
+                folderCounts[bucket, default: 0] += 1
+                largest.append((rel, entry.size))
+            }
+            if budget <= 0 { break }
+        }
+        var cats = [String: Any]()
+        for c in ["audio", "image", "video", "document", "other"] {
+            cats[c] = ["files": catCounts[c] ?? 0, "bytes": catBytes[c] ?? 0]
+        }
+        let topFolders: [[String: Any]] = folderBytes.sorted { $0.value > $1.value }.prefix(topN).map {
+            ["name": $0.key, "bytes": $0.value, "files": folderCounts[$0.key] ?? 0]
+        }
+        let topFiles: [[String: Any]] = largest.sorted { $0.1 > $1.1 }.prefix(topN).map {
+            ["path": $0.0, "bytes": $0.1]
+        }
+        return FileReceipt([
+            "path": path, "total_files": totalFiles, "total_bytes": totalBytes,
+            "truncated": truncated, "categories": cats, "top_folders": topFolders, "top_files": topFiles
+        ], count: totalFiles)
+    }
+
+    private func performBatch(_ ops: [BatchOpItem]) throws -> FileReceipt {
+        var results = [[String: Any]]()
+        var succeeded = 0, failed = 0
+        for item in ops {
+            let subAction: FileAction? = switch item.op {
+            case "make_folder": .folder
+            case "move_file": .move
+            case "create_text_file": .create
+            case "delete_file": .delete
+            default: nil
+            }
+            guard let action = subAction else {
+                failed += 1
+                results.append(["op": item.op, "path": item.path, "error": "invalid"])
+                continue
+            }
+            var prompt = FilePrompt(action: action, folder: self, path: item.path, to: item.to, content: item.content, provider: .deepseek)
+            if action == .delete {
+                prompt.review = try? review(prompt)
+            }
+            let r = perform(prompt)
+            var entry = r.rawObject
+            entry["op"] = item.op
+            entry["path"] = item.path
+            if !item.to.isEmpty { entry["to"] = item.to }
+            if r.error != nil { failed += 1 } else { succeeded += 1 }
+            results.append(entry)
+        }
+        return FileReceipt([
+            "status": failed == 0 ? "batch_done" : "batch_partial",
+            "total": ops.count,
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results
+        ], count: succeeded)
+    }
 }
 
 // 回执错误码，与 Android 和 docs/contracts.md 一致。
@@ -685,25 +1066,43 @@ struct FileReceipt {
     init(error: FileFailure) { self.init(["error": error.rawValue]) }
 }
 
-enum FileAction: String {
-    case list = "list_files", search = "search_files", read = "read_text_file", create = "create_text_file"
-    case overwrite = "overwrite_text_file", edit = "edit_text_file", folder = "make_folder"
-    case move = "move_file", delete = "delete_file", open = "open_file"
+struct BatchOpItem: Equatable {
+    let op, path, to, content: String
+}
 
-    var writes: Bool { self != .list && self != .search && self != .read && self != .open }
+enum FileAction: String {
+    case list = "list_files", search = "search_files", grep = "grep_files", read = "read_text_file"
+    case readDoc = "read_document", metadata = "media_metadata", duplicates = "find_duplicates"
+    case breakdown = "storage_breakdown", create = "create_text_file"
+    case overwrite = "overwrite_text_file", edit = "edit_text_file", folder = "make_folder"
+    case move = "move_file", delete = "delete_file", batch = "batch_file_ops", open = "open_file"
+
+    var writes: Bool {
+        switch self {
+        case .create, .overwrite, .edit, .folder, .move, .delete, .batch: true
+        default: false
+        }
+    }
     // 覆盖、编辑和删除在提示时留快照，执行前核对。
     var reviewed: Bool { self == .overwrite || self == .edit || self == .delete }
+    var alwaysConfirm: Bool { self == .overwrite || self == .edit || self == .delete || self == .batch || self == .open }
     var verb: String {
         switch self {
         case .list: "查看"
         case .search: "查找"
+        case .grep: "全文检索"
         case .read: "读取"
+        case .readDoc: "解析文档"
+        case .metadata: "查看元数据"
+        case .duplicates: "排查重复"
+        case .breakdown: "分析空间"
         case .create: "新建"
         case .overwrite: "覆盖"
         case .edit: "编辑"
         case .folder: "新建文件夹"
         case .move: "移动"
         case .delete: "删除"
+        case .batch: "批量执行"
         case .open: "打开"
         }
     }
@@ -725,6 +1124,17 @@ struct FilePrompt: Identifiable {
     var modifiedWithinDays = 0
     var startLine = 1
     var maxLines = 200
+    var pattern = ""
+    var useRegex = false
+    var caseSensitive = false
+    var fileGlob = ""
+    var maxMatches = 30
+    var docPage = 1
+    var maxChars = 12000
+    var ocr = true
+    var minSizeBytes = 1024
+    var topN = 10
+    var batchOps = [BatchOpItem]()
     var content = ""
     var oldText = ""
     var newText = ""
@@ -737,11 +1147,13 @@ extension FilePrompt {
     // 原生侧再校验一次参数，键集合必须与协议完全一致。
     init?(tool: String, args: [String: Any], folder: LocalFolder, provider: Provider) {
         guard let action = FileAction(rawValue: tool), let scope = args["scope"] as? String,
-              scope == "workspace" || scope == "device", let path = args["path"] as? String,
-              LocalFolder.segments(path, root: action == .list || action == .search) != nil else { return nil }
+              scope == "workspace" || scope == "device" else { return nil }
+        let allowRoot = [.list, .search, .grep, .duplicates, .breakdown, .batch].contains(action)
+        let path = (args["path"] as? String) ?? (action == .batch ? "" : nil)
+        guard let path, LocalFolder.segments(path, root: allowRoot) != nil else { return nil }
         self.init(action: action, folder: folder, path: path, scope: scope, provider: provider)
-        var allowed: Set<String> = ["scope", "path"]
-        var required: Set<String> = ["scope", "path"]
+        var allowed: Set<String> = action == .batch ? ["scope", "operations"] : ["scope", "path"]
+        var required: Set<String> = action == .batch ? ["scope", "operations"] : ["scope", "path"]
         switch action {
         case .list:
             allowed.formUnion(["type", "sort", "order", "offset", "limit"])
@@ -777,12 +1189,51 @@ extension FilePrompt {
                   (0...100000).contains(offset), (1...100).contains(limit) else { return nil }
             self.query = trimmed; self.kind = kind; self.modifiedWithinDays = days
             self.sort = sort; self.offset = offset; self.limit = limit
+        case .grep:
+            allowed.formUnion(["pattern", "regex", "case_sensitive", "file_glob", "max_matches"])
+            required.insert("pattern")
+            guard let pattern = args["pattern"] as? String, !pattern.isEmpty, pattern.count <= 200 else { return nil }
+            let maxM = args["max_matches"] as? Int ?? 30
+            guard (1...100).contains(maxM) else { return nil }
+            self.pattern = pattern
+            self.useRegex = args["regex"] as? Bool ?? false
+            self.caseSensitive = args["case_sensitive"] as? Bool ?? false
+            self.fileGlob = args["file_glob"] as? String ?? ""
+            self.maxMatches = maxM
         case .read:
             allowed.formUnion(["start_line", "max_lines"])
             let startLine = args["start_line"] as? Int ?? 1
             let maxLines = args["max_lines"] as? Int ?? 200
             guard (1...1000000).contains(startLine), (1...500).contains(maxLines) else { return nil }
             self.startLine = startLine; self.maxLines = maxLines
+        case .readDoc:
+            allowed.formUnion(["page", "max_chars", "ocr"])
+            let page = args["page"] as? Int ?? 1
+            let maxChars = args["max_chars"] as? Int ?? 12000
+            guard (1...1000).contains(page), (200...32000).contains(maxChars) else { return nil }
+            self.docPage = page; self.maxChars = maxChars; self.ocr = args["ocr"] as? Bool ?? true
+        case .duplicates:
+            allowed.formUnion(["type", "min_size_bytes", "limit"])
+            let kind = args["type"] as? String ?? "any"
+            let minSize = args["min_size_bytes"] as? Int ?? 1024
+            let limit = args["limit"] as? Int ?? 20
+            guard ["any", "folder", "audio", "image", "video", "document"].contains(kind),
+                  minSize >= 1, (1...50).contains(limit) else { return nil }
+            self.kind = kind; self.minSizeBytes = minSize; self.limit = limit
+        case .breakdown:
+            allowed.insert("top_n")
+            let topN = args["top_n"] as? Int ?? 10
+            guard (1...30).contains(topN) else { return nil }
+            self.topN = topN
+        case .batch:
+            guard let rawOps = args["operations"] as? [[String: Any]], (1...50).contains(rawOps.count) else { return nil }
+            var ops = [BatchOpItem]()
+            for item in rawOps {
+                guard let op = item["op"] as? String, let p = item["path"] as? String,
+                      LocalFolder.segments(p, root: false) != nil else { return nil }
+                ops.append(BatchOpItem(op: op, path: p, to: item["to"] as? String ?? "", content: item["content"] as? String ?? ""))
+            }
+            self.batchOps = ops
         case .create, .overwrite:
             guard let content = args["content"] as? String else { return nil }
             self.content = content
@@ -813,6 +1264,10 @@ extension FilePrompt {
             let names = ["folder": "文件夹", "audio": "音频", "image": "图片", "video": "视频", "document": "文档"]
             let what = query.isEmpty ? (names[kind] ?? "全部文件") : "「" + Self.short(query) + "」"
             return (path.isEmpty ? "" : "在「" + Self.short(path) + "」中") + "查找" + what
+        case .grep: return "全文检索「" + Self.short(pattern) + "」"
+        case .duplicates: return "排查重复文件"
+        case .breakdown: return "分析存储占用"
+        case .batch: return "批量整理 \(batchOps.count) 项文件"
         case .move: return "移动「" + Self.short(path) + "」到「" + Self.short(to) + "」"
         default: return action.verb + "「" + Self.short(path) + "」"
         }

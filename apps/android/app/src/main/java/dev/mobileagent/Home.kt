@@ -36,7 +36,7 @@ internal val ink = Color(0xFF181A1E)
 internal val mist = Color(0xFFEFEFF1)
 internal val quiet = Color(0xFF686A71)
 internal val amber = Color(0xFFA34518)
-internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES, LOGS }
+internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES, LOGS, MEMORY, SKILLS, LAB }
 
 @Composable
 internal fun Home(store: Workspace = viewModel()) {
@@ -85,6 +85,9 @@ internal fun Home(store: Workspace = viewModel()) {
         Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
         Panel.LOGS -> DiagnosticsSheet(store) { panel = null }
+        Panel.MEMORY -> MemorySheet(store) { panel = null }
+        Panel.SKILLS -> SkillsMcpSheet(store) { panel = null }
+        Panel.LAB -> LabSheet(store) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
             text = { Text("所有已结束的对话记录都会从本机删除，包括最近 30 条以外的记录。") },
             confirmButton = { TextButton({ panel = null; store.clearHistory() }) { Text("清空历史", color = Color.Red) } },
@@ -175,6 +178,47 @@ private fun Turn(store: Workspace, job: Record) {
                 Modifier.padding(start = if (live) 8.dp else 0.dp), color = quiet, fontSize = 13.sp)
         }
         val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
+        val planSteps = if (live || (playing && job.status == "planning")) store.livePlan else job.plan
+        if (planSteps.isNotEmpty()) {
+            var expanded by remember(job.id) { mutableStateOf(true) }
+            val doneCount = planSteps.count { it.status == "done" }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFFF6F7F9),
+                border = BorderStroke(1.dp, mist),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { expanded = !expanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("执行计划（$doneCount/${planSteps.size}）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = ink)
+                        Text(if (expanded) "收起" else "展开", fontSize = 12.sp, color = quiet)
+                    }
+                    if (expanded) {
+                        planSteps.forEach { s ->
+                            val mark = when (s.status) {
+                                "done" -> "✓"
+                                "in_progress" -> "▶"
+                                "skipped" -> "–"
+                                else -> "○"
+                            }
+                            val tint = when (s.status) {
+                                "done" -> Color(0xFF1F7A5A)
+                                "in_progress" -> accent
+                                else -> quiet
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+                                Text(mark, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(s.title, color = if (s.status == "done") quiet else ink, fontSize = 13.sp, lineHeight = 19.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         steps.forEach { step ->
             if (step.text.isNotEmpty()) SelectionContainer { MarkdownText(step.text) }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -189,6 +233,29 @@ private fun Turn(store: Workspace, job: Record) {
                     Row { Text("○   ", color = quiet); Text(it.removePrefix("- [ ] "), lineHeight = 25.sp) }
                 }
             } else MarkdownText(body)
+        }
+        if (!live && !playing && job.status == "saved" && job.text.isNotEmpty()) {
+            val citedPaths = remember(job.text) { extractCitedFilePaths(job.text) }
+            if (citedPaths.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    citedPaths.forEach { rel ->
+                        AssistChip(
+                            onClick = { store.openPathFromReply(rel) },
+                            label = {
+                                Text(
+                                    nameOf(rel),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp)
+                                )
+                            }
+                        )
+                    }
+                }
+            }
         }
         if (job.status == "failed") Text(job.failure.ifBlank { "未能完成这次请求。" }, color = amber)
         if (!live && !playing && !job.active) Row(verticalAlignment = Alignment.CenterVertically,
@@ -234,17 +301,27 @@ private fun ApprovalMenu(store: Workspace) {
                     val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                         prompt.answer.complete(PhotoCount.available(context))
                     }
-                    val opening = prompt.action is DeviceAction.Open
+                    val opening = prompt.action is DeviceAction.Open || prompt.action is DeviceAction.OpenApp ||
+                        prompt.action is DeviceAction.OpenUrl || prompt.action is DeviceAction.DraftMessage ||
+                        prompt.action is DeviceAction.ShareContent
                     Text(prompt.action.label + "？", fontWeight = FontWeight.SemiBold)
-                    Text(if (opening) "仅打开页面，设置由你修改。"
-                        else "仅将这次查询的数值发给 ${prompt.provider.label} 继续回答。", color = quiet, fontSize = 13.sp)
-                    Row {
+                    Text(when {
+                        prompt.action is DeviceAction.UiAct -> "将通过无障碍服务在屏幕上执行操作；银行/支付/密码/验证码界面会自动拦截。"
+                        prompt.action is DeviceAction.ShizukuExec -> "将在 Shizuku 白名单下执行该命令并把结果返回给 ${prompt.provider.label}。"
+                        prompt.action is DeviceAction.McpCall -> "将调用你连接的 Remote MCP 工具并把返回结果交给 ${prompt.provider.label}。"
+                        opening -> "仅打开系统页面或草稿，最终提交或发送由你确认。"
+                        else -> "仅将这次查询或操作的结果交给 ${prompt.provider.label} 继续回答。"
+                    }, color = quiet, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Button({
                             if (prompt.action is DeviceAction.Images && !PhotoCount.available(context)) {
                                 photos.launch(PhotoCount.permissions)
-                            } else prompt.answer.complete(true)
-                        }) { Text(if (opening) "打开设置" else "查询并发送") }
-                        TextButton({ prompt.answer.complete(false) }) { Text(if (opening) "不打开" else "不查询") }
+                            } else prompt.confirm(remember = false)
+                        }) { Text(if (opening) "允许打开" else "允许") }
+                        if (!prompt.action.alwaysConfirm) {
+                            TextButton({ prompt.confirm(remember = true) }) { Text("本会话允许", fontSize = 13.sp) }
+                        }
+                        TextButton({ prompt.answer.complete(false) }) { Text("拒绝") }
                     }
                 }
             }
@@ -282,6 +359,46 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
         }
     }
     ApprovalMenu(store)
+    if (store.guiAgentEnabled && store.waiting) {
+        Surface(
+            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xFFFFF4ED),
+            border = BorderStroke(1.dp, amber.copy(alpha = 0.35f))
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("混合 GUI Agent 运行中", color = amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                TextButton({
+                    SuyoriAccessibilityService.emergencyPaused = true
+                    store.active?.let { store.cancel(it.id) }
+                }) { Text("紧急接管/停止", color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+            }
+        }
+    }
+    store.lastUndo?.let { undo ->
+        if (!store.waiting && !store.busy) {
+            Surface(
+                Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFFF6F7F9),
+                border = BorderStroke(1.dp, mist)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("已改动：${undo.path.ifEmpty { undo.op }}", color = quiet, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    TextButton({ store.undoLastChange() }) { Text("撤销改动", fontSize = 13.sp) }
+                }
+            }
+        }
+    }
     val canSend = store.canSend
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         store.photosGranted()
@@ -327,6 +444,17 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                 }
                 Text(store.mode.label, Modifier.clickable { show(Panel.ACCESS) }.padding(vertical = 6.dp).background(mist, CircleShape)
                     .padding(horizontal = 10.dp, vertical = 7.dp), color = ink, fontSize = 13.sp)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (store.planMode) "规划中" else "规划",
+                    Modifier.clickable(enabled = !store.busy && !live) { store.togglePlanMode() }
+                        .padding(vertical = 6.dp)
+                        .background(if (store.planMode) accent.copy(alpha = 0.14f) else mist, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    color = if (store.planMode) accent else quiet,
+                    fontSize = 13.sp,
+                    fontWeight = if (store.planMode) FontWeight.SemiBold else FontWeight.Normal
+                )
                 Spacer(Modifier.width(6.dp))
                 Text((store.effective?.let(store.models::getValue) ?: "选择模型") + " ﹀",
                     Modifier.weight(1f).clickable { show(Panel.MODELS) }.padding(vertical = 10.dp, horizontal = 4.dp),

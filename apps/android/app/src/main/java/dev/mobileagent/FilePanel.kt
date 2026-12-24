@@ -146,9 +146,32 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
             color = quiet, fontSize = 13.sp)
         is DeviceAction.ListFiles -> Text("把这个文件夹的统计数量和本页条目的名称、大小、修改时间发给 $model。",
             color = quiet, fontSize = 13.sp)
+        is DeviceAction.GrepFiles -> Text("在文本文件中全文检索「${action.pattern}」，把命中的路径、行号和片段发给 $model。",
+            color = quiet, fontSize = 13.sp)
         is DeviceAction.ReadFile -> Text("把文件指定行范围（最多 64 KiB）的正文发给 $model。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.ReadDocument -> Text("在本机解析该文档（PDF/Office/EPUB/CSV）的第 ${action.page} 页文字并发送给 $model。",
+            color = quiet, fontSize = 13.sp)
+        is DeviceAction.MediaMetadata -> Text("仅读取文件尺寸、时长或歌手专辑等元数据发给 $model，不上传原始文件。",
+            color = quiet, fontSize = 13.sp)
+        is DeviceAction.FindDuplicates -> Text("在本机按大小和哈希查找重复文件，把分组结果和可释放空间发给 $model。",
+            color = quiet, fontSize = 13.sp)
+        is DeviceAction.StorageBreakdown -> Text("在本机汇总分类占用、最大文件夹和前 ${action.topN} 个大文件并发送给 $model。",
+            color = quiet, fontSize = 13.sp)
         is DeviceAction.OpenFile -> Text("使用手机已安装的系统应用打开或播放此文件，不会把文件内容发给 $model。",
             color = quiet, fontSize = 13.sp)
+        is DeviceAction.BatchFileOps -> {
+            Text("将依次执行以下 ${action.operations.size} 项文件操作（支持完成后一键撤销）：", color = quiet, fontSize = 13.sp)
+            val preview = action.operations.take(12).joinToString("\n") { op ->
+                when (op.op) {
+                    "make_folder" -> "• 新建文件夹 ${op.path}"
+                    "move_file" -> "• 移动 ${op.path} → ${op.to}"
+                    "create_text_file" -> "• 新建文件 ${op.path}"
+                    "delete_file" -> "• 删除 ${op.path}"
+                    else -> "• ${op.op} ${op.path}"
+                }
+            } + if (action.operations.size > 12) "\n…以及其余 ${action.operations.size - 12} 项" else ""
+            FileText(preview)
+        }
         is DeviceAction.CreateFile -> {
             FileText(action.content)
             Text("只新建，不覆盖同名文件。", color = quiet, fontSize = 13.sp)
@@ -187,27 +210,34 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
         }
         return
     }
-    val destructive = action is DeviceAction.Existing
+    val destructive = action is DeviceAction.Existing || action is DeviceAction.BatchFileOps
     val accept = when (action) {
         is DeviceAction.CreateFile, is DeviceAction.MakeFolder -> "新建"
         is DeviceAction.Delete -> "确认删除"
         is DeviceAction.Move -> "移动"
         is DeviceAction.EditFile -> "应用修改"
         is DeviceAction.Overwrite -> "覆盖文件"
+        is DeviceAction.BatchFileOps -> "批量执行"
         is DeviceAction.OpenFile -> "打开文件"
-        is DeviceAction.ReadFile -> "发送正文"
+        is DeviceAction.ReadFile, is DeviceAction.ReadDocument -> "发送正文"
         is DeviceAction.ListFiles -> "发送列表"
-        is DeviceAction.FindFiles -> "允许查找"
+        is DeviceAction.FindFiles, is DeviceAction.GrepFiles, is DeviceAction.FindDuplicates,
+        is DeviceAction.StorageBreakdown, is DeviceAction.MediaMetadata -> "允许检查"
     }
     val decline = when (action) {
         is DeviceAction.Write -> "不" + action.verb
         is DeviceAction.OpenFile -> "不打开"
         else -> "不发送"
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Button({ if (store.tool === prompt) prompt.confirm() }, colors = if (destructive) ButtonDefaults.buttonColors(
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Button({ if (store.tool === prompt) prompt.confirm(remember = false) }, colors = if (destructive) ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.buttonColors()) {
             Text(accept)
+        }
+        if (!action.alwaysConfirm) {
+            TextButton({ if (store.tool === prompt) prompt.confirm(remember = true) }) {
+                Text("本会话允许", fontSize = 13.sp)
+            }
         }
         TextButton({ prompt.answer.complete(false) }) { Text(decline) }
     }

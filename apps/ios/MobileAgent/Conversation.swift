@@ -67,6 +67,8 @@ private struct Turn: View {
     private var playing: Bool { store.playing == job.id }
     private var text: String { playing ? store.preview : job.text }
     private var lines: [ActivityLine] { job.status == "planning" && playing ? store.activity : job.activity }
+    private var planSteps: [PlanStep] { job.status == "planning" && playing ? store.livePlan : job.plan }
+    @State private var planExpanded = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -87,11 +89,50 @@ private struct Turn: View {
                 Text("·")
                 Text(job.status == "planning" && !live ? "已中断" : (live && (store.prompt != nil || store.searchPrompt != nil) ? "等你选择" : job.label))
             }.font(.footnote).foregroundStyle(.secondary)
+            if !planSteps.isEmpty {
+                let doneCount = planSteps.filter { $0.status == "done" }.count
+                VStack(alignment: .leading, spacing: 6) {
+                    Button { planExpanded.toggle() } label: {
+                        HStack {
+                            Text("执行计划（\(doneCount)/\(planSteps.count)）").font(.footnote.weight(.semibold)).foregroundStyle(ink)
+                            Spacer()
+                            Text(planExpanded ? "收起" : "展开").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.plain)
+                    if planExpanded {
+                        ForEach(Array(planSteps.enumerated()), id: \.offset) { _, s in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(s.status == "done" ? "✓" : s.status == "in_progress" ? "▶" : s.status == "skipped" ? "–" : "○")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(s.status == "done" ? .green : s.status == "in_progress" ? accent : .secondary)
+                                Text(s.title).font(.footnote).foregroundStyle(s.status == "done" ? .secondary : ink)
+                            }
+                        }
+                    }
+                }.padding(12).background(Color(white: 0.965), in: .rect(cornerRadius: 12))
+            }
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 if !line.text.isEmpty { MarkdownView(content: line.text) }
                 Label(line.label, systemImage: "terminal").font(.subheadline).foregroundStyle(.secondary)
             }
             if !text.isEmpty { reply }
+            if !live && !playing && job.status == "saved" && !job.text.isEmpty {
+                let cited = Self.extractCitedPaths(job.text)
+                if !cited.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(cited, id: \.self) { rel in
+                                Button { store.openPathFromReply(rel) } label: {
+                                    Label((rel as NSString).lastPathComponent, systemImage: "doc")
+                                        .font(.caption).lineLimit(1)
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(mist, in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
             if job.status == "failed" {
                 Text(job.failure ?? "未能完成这次请求。").foregroundStyle(amber)
             }
@@ -131,6 +172,23 @@ private struct Turn: View {
                 }.disabled(store.active != nil || !store.input.isEmpty)
             }
         }.font(.subheadline)
+    }
+
+    private static func extractCitedPaths(_ text: String) -> [String] {
+        guard let rx = try? NSRegularExpression(pattern: "`([^`\\n]{2,240})`") else { return [] }
+        let ns = text as NSString
+        var found = [String]()
+        for m in rx.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let raw = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !raw.isEmpty, !raw.contains("://"), !raw.hasPrefix(".") else { continue }
+            let ext = (raw as NSString).pathExtension
+            if !ext.isEmpty && ext.count <= 10 && LocalFolder.segments(raw, root: false) != nil && !found.contains(raw) {
+                found.append(raw)
+                if found.count >= 6 { break }
+            }
+        }
+        return found
     }
 }
 
