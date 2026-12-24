@@ -501,7 +501,12 @@ private fun harnessAppendBatch(
 // 由 Rust Harness 统一驱动 Agent 工具循环：支持同轮只读并行批次、Plan Mode 拦截、步数去重、24 KiB 回执裁剪与连续失败熔断。
 internal suspend fun runAgent(
     api: String, request: JSONObject, infer: suspend (JSONObject) -> JSONObject,
-    planMode: Boolean = false,
+    perform: suspend (DeviceAction) -> JSONObject
+): JSONObject = runAgent(api, request, infer, false, perform)
+
+internal suspend fun runAgent(
+    api: String, request: JSONObject, infer: suspend (JSONObject) -> JSONObject,
+    planMode: Boolean,
     perform: suspend (DeviceAction) -> JSONObject
 ): JSONObject {
     var currentRequest = request
