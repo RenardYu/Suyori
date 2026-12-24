@@ -9,10 +9,10 @@
 
 Suyori 直接连接你选择的模型，无需电脑常驻或自建服务器。对话记录和附件副本保存在手机上，文件操作也在本机执行。
 
-## 下载最新版 · 0.1.0 预览版 · 构建 15
+## 下载最新版 · 0.1.0 预览版 · 构建 17
 
-- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.15/suyori-0.1.0-15-android-debug.apk)**　Android 8.0+，调试签名
-- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.15/suyori-0.1.0-15-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
+- **[下载 Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.17/suyori-0.1.0-17-android-debug.apk)**　Android 8.0+，调试签名
+- **[下载 iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.17/suyori-0.1.0-17-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名
 
 **[历史版本下载（含最新版）](docs/downloads.md)**
 
