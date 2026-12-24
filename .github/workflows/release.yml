@@ -61,7 +61,7 @@ jobs:
           path: dist/*.apk
 
   ios:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     needs: [meta, core]
     steps:
@@ -74,9 +74,9 @@ jobs:
           BUILD="${{ needs.meta.outputs.build }}"
           mkdir -p dist
 
-          # 1. 未签名真机 Release IPA
+          # 1. 未签名真机 Release IPA (arm64)
           xcodebuild -project apps/ios/MobileAgent.xcodeproj -scheme MobileAgent \
-            -configuration Release -sdk iphoneos -arch arm64 \
+            -configuration Release -sdk iphoneos ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath target/ios-device \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
@@ -85,11 +85,11 @@ jobs:
           cp -R target/ios-device/Build/Products/Release-iphoneos/MobileAgent.app target/ipa-stage/Payload/
           (cd target/ipa-stage && zip -qr "$GITHUB_WORKSPACE/dist/suyori-${VERSION}-${BUILD}-ios-unsigned.ipa" Payload)
 
-          # 2. Apple Silicon 模拟器 Release ZIP
+          # 2. Apple Silicon 模拟器 Release ZIP (arm64)
           xcodebuild -project apps/ios/MobileAgent.xcodeproj -scheme MobileAgent \
-            -configuration Release -sdk iphonesimulator -arch arm64 \
+            -configuration Release -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath target/ios-sim \
-            ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_ALLOWED=NO \
             build
           (cd target/ios-sim/Build/Products/Release-iphonesimulator && zip -qr "$GITHUB_WORKSPACE/dist/suyori-${VERSION}-${BUILD}-ios-simulator-arm64.zip" MobileAgent.app)
       - uses: actions/upload-artifact@v4
