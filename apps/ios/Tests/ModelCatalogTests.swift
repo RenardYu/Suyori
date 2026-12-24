@@ -131,9 +131,10 @@ extension ModelCatalogTests {
         XCTAssertEqual(try call(.search, "笔记/a.md")["error"] as? String, "unsupported")
         XCTAssertEqual(try call(.read, "笔记/缺失")["error"] as? String, "not_found")
         let read = try call(.read, "笔记/a.md")
-        XCTAssertEqual(Set(read.keys), ["path", "text", "size", "truncated"])
+        XCTAssertTrue(Set(["path", "text", "size", "truncated", "start_line", "end_line", "total_lines", "has_more"]).isSubset(of: Set(read.keys)))
         XCTAssertEqual(read["text"] as? String, "原始")
         XCTAssertEqual(read["truncated"] as? Bool, false)
+        XCTAssertEqual(read["total_lines"] as? Int, 1)
         // 截断时去掉不完整的多字节字符。
         try Data((String(repeating: "a", count: 65535) + "你").utf8).write(to: root.appending(path: "笔记/长.txt"))
         let long = try call(.read, "笔记/长.txt")
@@ -148,7 +149,10 @@ extension ModelCatalogTests {
         XCTAssertNotNil(try call(.list, "链接")["error"])
         try Data().write(to: root.appending(path: "bad:name"))
         let listing = try call(.list, "")
-        XCTAssertEqual(Set(listing.keys), ["path", "entries", "truncated"])
+        XCTAssertTrue(Set(["path", "entries", "truncated", "total", "files", "folders", "total_size", "offset", "limit", "returned", "has_more", "sort", "order"]).isSubset(of: Set(listing.keys)))
+        XCTAssertEqual(listing["total"] as? Int, 2)
+        XCTAssertEqual(listing["folders"] as? Int, 1)
+        XCTAssertEqual(listing["files"] as? Int, 1)
         let entries = try XCTUnwrap(listing["entries"] as? [[String: Any]])
         XCTAssertEqual(entries.compactMap { $0["name"] as? String }, ["笔记", "二进制.bin"])
         XCTAssertNil(entries[0]["size"])
@@ -650,7 +654,7 @@ extension ModelCatalogTests {
         XCTAssertTrue(seen[2].contains(#""status":"created""#))
         XCTAssertEqual(try folder.read("资料/摘要.md"), "摘要")
         XCTAssertEqual(store.tasks.first?.activity.map(\.label), [
-            "已完成 · 查找「唯一」（1 项）", "已完成 · 读取「资料/唯一目标.TXT」", "已完成 · 新建「资料/摘要.md」",
+            "已完成 · 查找「唯一」（共 1 项）", "已完成 · 读取「资料/唯一目标.TXT」", "已完成 · 新建「资料/摘要.md」",
         ])
     }
 
@@ -699,7 +703,7 @@ extension ModelCatalogTests {
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
             let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
             seen = messages.filter { $0["role"] as? String == "tool" }.compactMap { $0["content"] as? String }
-            guard seen.count < 16 else {
+            guard seen.count < 20 else {
                 XCTAssertEqual(request["tool_choice"] as? String, "none")
                 return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"列完了"}}]}"#.utf8)
             }
@@ -717,7 +721,7 @@ extension ModelCatalogTests {
         store.input = "列出工作区"
         await store.send()
         for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(seen.count, 16)
+        XCTAssertEqual(seen.count, 20)
         XCTAssertTrue(seen.first?.contains(#""entries""#) == true)
         XCTAssertTrue(seen.dropFirst().allSatisfy { $0 == #"{"error":"duplicate_call"}"# })
         XCTAssertEqual(store.tasks.first?.text, "列完了")
