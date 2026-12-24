@@ -51,17 +51,21 @@ class DeviceAgentTest {
         val finalResp = runAgent("chat", initReq, {
             turn++
             if (turn == 1) {
-                JSONObject().put("choices", org.json.JSONArray().put(JSONObject()
-                    .put("finish_reason", "tool_calls")
-                    .put("message", JSONObject().put("content", "我同时查看两个目录。").put("tool_calls", org.json.JSONArray()
-                        .put(JSONObject().put("type", "function").put("id", "c1").put("function", JSONObject()
-                            .put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Music").toString())))
-                        .put(JSONObject().put("type", "function").put("id", "c2").put("function", JSONObject()
-                            .put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Download").toString()))))))
+                val c1 = JSONObject().put("type", "function").put("id", "c1").put(
+                    "function",
+                    JSONObject().put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Music").toString())
+                )
+                val c2 = JSONObject().put("type", "function").put("id", "c2").put(
+                    "function",
+                    JSONObject().put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Download").toString())
+                )
+                val msg = JSONObject().put("content", "我同时查看两个目录。").put("tool_calls", org.json.JSONArray().put(c1).put(c2))
+                val choice = JSONObject().put("finish_reason", "tool_calls").put("message", msg)
+                JSONObject().put("choices", org.json.JSONArray().put(choice))
             } else {
-                JSONObject().put("choices", org.json.JSONArray().put(JSONObject()
-                    .put("finish_reason", "stop")
-                    .put("message", JSONObject().put("content", "共查到 10 首"))))
+                val msg = JSONObject().put("content", "共查到 10 首")
+                val choice = JSONObject().put("finish_reason", "stop").put("message", msg)
+                JSONObject().put("choices", org.json.JSONArray().put(choice))
             }
         }, planMode = false, observer = observer) { _, action ->
             lock.withLock {
