@@ -95,8 +95,10 @@ struct FileApproval: View {
         case .create: "新建文件"
         case .folder: "新建文件夹"
         case .move: "确认移动"
+        case .edit: "应用修改"
         case .overwrite: "覆盖文件"
         case .delete: "确认删除"
+        case .open: "打开文件"
         }
     }
 
@@ -127,6 +129,12 @@ struct FileApproval: View {
             case .folder:
                 line("新建", prompt.path)
                 Text("上级文件夹必须已存在。").font(.footnote)
+            case .edit:
+                line("编辑", prompt.path)
+                Text("替换前").font(.footnote)
+                preview(prompt.oldText)
+                Text("替换后").font(.footnote)
+                preview(prompt.newText)
             case .overwrite:
                 line("覆盖", prompt.path)
                 if let original = prompt.review?.original {
@@ -135,6 +143,9 @@ struct FileApproval: View {
                 }
                 Text("覆盖后").font(.footnote)
                 preview(prompt.content)
+            case .open:
+                line("打开", prompt.path)
+                Text("使用系统预览打开或播放此文件，不会把文件内容发送给 " + prompt.provider.label + "。").font(.footnote)
             case .move:
                 line("从", prompt.path)
                 line("到", prompt.to)
@@ -147,8 +158,8 @@ struct FileApproval: View {
             HStack(spacing: 14) {
                 Button(accept) { store.resolve(prompt, allow: true) }
                     .buttonStyle(.borderedProminent)
-                    .tint(prompt.action == .delete || prompt.action == .overwrite ? .red : accent)
-                Button(prompt.action.writes ? "不" + prompt.action.verb : "不发送") {
+                    .tint(prompt.action == .delete || prompt.action == .overwrite || prompt.action == .edit ? .red : accent)
+                Button(prompt.action == .open ? "不打开" : (prompt.action.writes ? "不" + prompt.action.verb : "不发送")) {
                     store.resolve(prompt, allow: false)
                 }.foregroundStyle(.secondary)
             }.font(.subheadline)

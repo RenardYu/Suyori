@@ -42,6 +42,7 @@ internal class Submission(val kind: String, val goal: String, val provider: Prov
         if (replace != null) data.put("replace", replace)
         requireNotNull(provider)
         return data.put("model", requireNotNull(model)).put("provider", provider.id)
+            .put("today", java.time.LocalDate.now().toString())
             .put(if (agent) "agent" else "stream", true).put("grant", "once")
     }
 }
@@ -105,6 +106,9 @@ class Workspace @JvmOverloads constructor(
         check(page.error == null)
         return page.tasks
     }
+
+    internal suspend fun exportDiagnosticLogs(currentOnly: Boolean): String =
+        engine.exportLogs(thread = if (currentOnly) current else null, limit = 300)
 
     internal val updates = Updates(app.getSharedPreferences("release-check", 0))
     private var versionJob: Job? = null
@@ -410,13 +414,16 @@ class Workspace @JvmOverloads constructor(
         if (action is DeviceAction.Existing) {
             val target = root ?: return failure("no_access")
             snapshot = try {
-                withContext(Dispatchers.IO) { target.snapshot(action.path, action is DeviceAction.Overwrite) }
+                withContext(Dispatchers.IO) {
+                    target.snapshot(action.path, action is DeviceAction.Overwrite || action is DeviceAction.EditFile)
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: FileError) { return failure(e.code) }
             catch (_: SecurityException) { return failure("no_access") }
             catch (_: Exception) { return failure("unavailable") }
             approved = false
         }
+        if (action is DeviceAction.OpenFile) approved = false
         if (!approved && !ask(id, ToolPrompt(action, provider, place = place, snapshot = snapshot))) {
             return failure("permission_denied")
         }
@@ -426,10 +433,11 @@ class Workspace @JvmOverloads constructor(
             return withContext(Dispatchers.IO) {
                 try {
                     val target = root
-                    if (target != null) target.run(action, snapshot)
+                    if (target != null) target.run(app, action, snapshot)
                     else {
                         val find = action as DeviceAction.FindFiles
-                        MediaIndex.search(app, find.path, find.query, find.kind)
+                        MediaIndex.search(app, find.path, find.query, find.kind, find.modifiedWithinDays,
+                            find.sort, find.offset, find.limit)
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (e: FileError) { failure(e.code) }
@@ -482,17 +490,37 @@ class Workspace @JvmOverloads constructor(
                             }
                             stream.response ?: result
                         }) { action ->
+                            val startedAt = System.currentTimeMillis()
                             val receipt = perform(id, provider, action)
-                            val status = when (receipt.optString("error", receipt.optString("status"))) {
+                            val elapsedMs = System.currentTimeMillis() - startedAt
+                            val statusCode = receipt.optString("error", receipt.optString("status"))
+                            val status = when (statusCode) {
                                 "denied", "permission_denied" -> "已拒绝"
-                                "exists", "changed", "not_empty" -> "已跳过"
-                                "", "viewed", "trashed", "deleted", "created", "overwritten", "folder_created", "moved" -> "已完成"
+                                "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match" -> "已跳过"
+                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened" -> "已完成"
                                 else -> "未完成"
                             }
-                            // 查找结果只在活动行显示数量，路径留在工具回执和模型回答中。
-                            val count = receipt.optJSONArray("matches")?.length()
-                            val detail = if (count == null) "" else
-                                "（" + count + (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
+                            engine.logEvent(
+                                category = "tool_exec",
+                                summary = "${action.javaClass.simpleName} -> ${statusCode.ifEmpty { "ok" }} (${elapsedMs}ms)",
+                                level = if (receipt.has("error")) "warn" else "info",
+                                task = id,
+                                detail = JSONObject()
+                                    .put("elapsedMs", elapsedMs)
+                                    .put("error", receipt.optString("error"))
+                                    .put("total", receipt.optInt("total", receipt.optInt("total_matches", -1)))
+                                    .put("returned", receipt.optInt("returned", -1))
+                                    .put("truncated", receipt.optBoolean("truncated", false))
+                            )
+                            // 查找和列目录在活动行显示精确总数或返回数。
+                            val detail = when {
+                                receipt.has("total_matches") -> "（共 " + receipt.getInt("total_matches") +
+                                    (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
+                                receipt.has("total") -> "（共 " + receipt.getInt("total") + " 项）"
+                                receipt.optJSONArray("matches") != null -> "（" + receipt.getJSONArray("matches").length() +
+                                    (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
+                                else -> ""
+                            }
                             withContext(Dispatchers.Main) {
                                 check(active?.id == id)
                                 // 完整路径保留在确认提示，活动行限制在核心的字节上限内。

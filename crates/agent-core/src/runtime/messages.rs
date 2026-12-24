@@ -1,5 +1,6 @@
-use crate::conversations;
-use crate::provider::{self, Checklist, Failure, Provider};
+use crate::harness::{self, context, telemetry};
+use crate::protocol::provider::{self, Checklist, Failure, Platform, Provider};
+use crate::storage::{conversations, diagnostics};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +23,17 @@ pub enum Kind {
 
 type Submission = Result<Option<(&'static str, Value)>, &'static str>;
 
+fn valid_iso_date(date: &str) -> bool {
+    date.len() == 10
+        && date.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 4 | 7) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -35,11 +47,14 @@ pub struct Start {
     #[serde(default)]
     agent: bool,
     #[serde(default)]
-    platform: provider::Platform,
+    platform: Platform,
     #[serde(default)]
     kind: Kind,
     thread: Option<i64>,
     replace: Option<i64>,
+    /// 宿主可选提供本机自然日（YYYY-MM-DD），便于模型准确理解「今天/昨天」。
+    #[serde(default)]
+    today: Option<String>,
 }
 
 pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission> {
@@ -54,6 +69,7 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
         kind,
         thread,
         replace,
+        today,
     } = start;
     let (goal, model) = (goal.trim(), model.trim());
     if goal.is_empty()
@@ -63,6 +79,11 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     {
         return Ok(Err("请检查模型名，目标须为 1 至 8000 字"));
     }
+    let today = match today.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) if valid_iso_date(d) => Some(d),
+        Some(_) => return Ok(Err("请检查日期格式")),
+        None => None,
+    };
     let chat = kind == Kind::Chat;
     let kind = if chat { "chat" } else { "work" };
     if let Some(id) = thread {
@@ -80,17 +101,26 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     if grant.is_none() {
         return Ok(Err("请先允许向所选模型发送本次输入"));
     }
-    let history = if let Some(id) = thread {
-        let Some(history) = conversations::context(tx, id, provider.id(), model)? else {
+
+    let assembled = if let Some(id) = thread {
+        let Some(turns) = conversations::raw_turns(tx, id, provider.id(), model)? else {
             return Ok(Err("请切回原模型或新建对话。"));
         };
-        history
+        context::assemble(&turns, goal, agent)
     } else {
-        Vec::new()
+        context::assemble(&[], goal, agent)
     };
-    let (route, mut body) = provider::request(&provider, model, goal, chat && !agent, history);
+
+    let (route, mut body) =
+        provider::request(&provider, model, goal, chat && !agent, assembled.messages);
     if agent {
-        provider::enable_agent(&mut body, route, platform);
+        harness::enable_agent(
+            &mut body,
+            route,
+            platform,
+            today,
+            assembled.telemetry.topic_shifted,
+        );
     }
     if streaming {
         body["stream"] = json!(true);
@@ -101,11 +131,41 @@ pub fn submit(tx: &Transaction<'_>, start: Start) -> rusqlite::Result<Submission
     }
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO tasks(goal,model,status,draft,api,stream_state,kind,thread_id,work_thread,provider,agent) VALUES(?,?,'planning',NULL,?,?,?,?,?,?,?)",
-        params![goal, model, route, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), provider.id(),agent],
+        params![goal, model, route, state, kind, thread.filter(|_| chat), thread.filter(|_| !chat), provider.id(), agent],
     )?;
     if inserted != 1 {
         return Ok(Err("已有任务正在处理，请先完成或取消"));
     }
+    let task_id = tx.last_insert_rowid();
+    let thread_id = thread.unwrap_or(task_id);
+    let _ = diagnostics::record(
+        tx,
+        Some(thread_id),
+        Some(task_id),
+        "context",
+        "info",
+        &format!(
+            "开始新一轮 ({}/{} · {})",
+            provider.id(),
+            model,
+            platform.id()
+        ),
+        json!({
+            "api": route,
+            "agent": agent,
+            "today": today,
+            "goalPreview": telemetry::preview(goal, 80),
+            "rawTurns": assembled.telemetry.raw_turns,
+            "selectedTurns": assembled.telemetry.selected_turns,
+            "compactedTurns": assembled.telemetry.compacted_turns,
+            "droppedTurns": assembled.telemetry.dropped_turns,
+            "topicShifted": assembled.telemetry.topic_shifted,
+            "currentDomain": assembled.telemetry.current_domain,
+            "recentDomain": assembled.telemetry.recent_domain,
+            "rawBytes": assembled.telemetry.raw_bytes,
+            "finalBytes": assembled.telemetry.final_bytes,
+        }),
+    );
     Ok(Ok(Some((route, body))))
 }
 
@@ -115,30 +175,60 @@ pub fn complete(
     response: &Value,
     failure: Option<Failure>,
 ) -> rusqlite::Result<usize> {
-    let route: Option<(String, String, bool)> = tx
+    let route: Option<(String, String, bool, i64)> = tx
         .query_row(
-            "SELECT coalesce(api,'chat'), kind, agent FROM tasks WHERE id=? AND status='planning'",
+            "SELECT coalesce(api,'chat'), kind, agent, conversation FROM tasks WHERE id=? AND status='planning'",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((route, kind, agent)) = route else {
+    let Some((route, kind, agent, thread_id)) = route else {
         return Ok(0);
     };
     let reply = (kind == "chat" || agent)
         .then(|| provider::reply(&route, response))
         .flatten();
+    let failure_code = failure.as_ref().map(Failure::code);
     let (draft, error) = if let Some(failure) = failure {
         (None, Some(failure.message()))
     } else if (kind == "chat" && !agent) || reply.is_some() {
         if let Some(text) = reply {
-            return tx.execute("UPDATE tasks SET status='saved', artifact=?, stream_state=NULL, preview=NULL WHERE id=? AND status='planning'",params![text,id]);
+            let rows = tx.execute(
+                "UPDATE tasks SET status='saved', artifact=?, stream_state=NULL, preview=NULL WHERE id=? AND status='planning'",
+                params![text, id],
+            )?;
+            if rows == 1 {
+                let _ = diagnostics::record(
+                    tx,
+                    Some(thread_id),
+                    Some(id),
+                    "turn",
+                    "info",
+                    "本轮已完成",
+                    json!({"status": "saved", "replyBytes": text.len()}),
+                );
+            }
+            return Ok(rows);
         }
         (None, Some("未收到完整的文本回复。".into()))
     } else if agent {
         if let Some(q) = provider::Question::parse(&route, response) {
-            return tx.execute("UPDATE tasks SET status='saved',artifact=?,options=?,preview=NULL WHERE id=? AND status='planning'",
-                params![q.question, json!(q.options).to_string(), id]);
+            let rows = tx.execute(
+                "UPDATE tasks SET status='saved',artifact=?,options=?,preview=NULL WHERE id=? AND status='planning'",
+                params![q.question, json!(q.options).to_string(), id],
+            )?;
+            if rows == 1 {
+                let _ = diagnostics::record(
+                    tx,
+                    Some(thread_id),
+                    Some(id),
+                    "turn",
+                    "info",
+                    "模型发起追问",
+                    json!({"status": "question", "options": q.options.len()}),
+                );
+            }
+            return Ok(rows);
         }
         (None, Some("模型回复或操作格式无效，请重试。".into()))
     } else if let Some(plan) = Checklist::from_completion(&route, response) {
@@ -150,11 +240,27 @@ pub fn complete(
         )
     };
     let status = if draft.is_some() { "review" } else { "failed" };
-    tx.execute(
+    let rows = tx.execute(
         "UPDATE tasks SET status=?, draft=?, failure=?, stream_state=NULL,
         preview=CASE WHEN ?='failed' THEN preview END WHERE id=? AND status='planning'",
         params![status, draft, error, status, id],
-    )
+    )?;
+    if rows == 1 {
+        let _ = diagnostics::record(
+            tx,
+            Some(thread_id),
+            Some(id),
+            "turn",
+            if status == "failed" { "error" } else { "info" },
+            if status == "failed" {
+                "本轮执行失败"
+            } else {
+                "生成待审清单"
+            },
+            json!({"status": status, "failureCode": failure_code}),
+        );
+    }
+    Ok(rows)
 }
 
 // 只能由原生端写入按天聚合的查询结果，模型响应没有此入口。
@@ -177,16 +283,7 @@ impl PhotoCount {
         if goal.is_empty()
             || goal.chars().count() > 8000
             || !(1..=31).contains(&self.days.len())
-            || self.days.iter().any(|(date, _)| {
-                date.len() != 10
-                    || !date.bytes().enumerate().all(|(i, c)| {
-                        if matches!(i, 4 | 7) {
-                            c == b'-'
-                        } else {
-                            c.is_ascii_digit()
-                        }
-                    })
-            })
+            || self.days.iter().any(|(date, _)| !valid_iso_date(date))
             || self.days.windows(2).any(|dates| dates[0].0 >= dates[1].0)
         {
             return Ok(Err("请检查图片统计范围"));

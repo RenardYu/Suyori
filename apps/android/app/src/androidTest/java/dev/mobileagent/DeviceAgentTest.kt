@@ -80,14 +80,14 @@ class DeviceAgentTest {
         assertTrue(runCatching { DeviceAction.parse("count_images",JSONObject("""{"days":99}""")) }.isFailure)
     }
 
-    @Test fun maxSixteenStepsInSameRequest() = runBlocking {
+    @Test fun maxTwentyStepsInSameRequest() = runBlocking {
         var calls = 0
         var operations = 0
         runAgent("chat",JSONObject("""{"messages":[]}"""),{ body ->
             calls++
-            if (calls == 17) {
+            if (calls == AGENT_STEPS + 1) {
                 assertEquals("none",body.getString("tool_choice"))
-                assertEquals(32,body.getJSONArray("messages").length())
+                assertEquals(AGENT_STEPS * 2,body.getJSONArray("messages").length())
                 JSONObject("""{"choices":[{"finish_reason":"stop","message":{"content":"完成"}}]}""")
             } else {
                 val result = call("id$calls")
@@ -97,8 +97,8 @@ class DeviceAgentTest {
                 result
             }
         }, { operations++; JSONObject().put("count",1) })
-        assertEquals(16,operations)
-        assertEquals(17,calls)
+        assertEquals(AGENT_STEPS,operations)
+        assertEquals(AGENT_STEPS + 1,calls)
     }
 
     @Test fun responsesCarriesCallIdAndOnlyAggregate() = runBlocking {
@@ -257,6 +257,17 @@ class DeviceAgentTest {
             assertEquals("a", File(dir, "Documents/PDF/a.pdf").readText())
             assertEquals("b", File(dir, "Documents/PDF/b.PDF").readText())
             assertEquals(listOf("keep.txt"), File(dir, "Download").list()?.toList())
+
+            // 验证分页、精确总数与局部编辑
+            val page = root.list("Documents/PDF", sort = "name", order = "asc", offset = 0, limit = 1)
+            assertEquals(2, page.getInt("total"))
+            assertEquals(1, page.getInt("returned"))
+            assertTrue(page.getBoolean("has_more"))
+            assertEquals(1, page.getInt("next_offset"))
+            val snap = root.snapshot("Download/keep.txt", text = true)
+            val edited = root.edit(snap, "保留", "已更新")
+            assertEquals("edited", edited.getString("status"))
+            assertEquals("已更新", File(dir, "Download/keep.txt").readText())
         } finally { dir.deleteRecursively() }
     }
 

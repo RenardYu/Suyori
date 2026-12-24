@@ -38,6 +38,7 @@ struct LocalFolder: Equatable {
     }
 
     static let textLimit = 65536
+    static let patchLimit = 32768
 
     // 仅在操作期间持有目录访问权。拒绝符号链接和跨目录名称。
     private func scoped<T>(_ operation: () throws -> T) throws -> T {
@@ -272,7 +273,7 @@ extension LocalFolder {
         return try access { base in
             let (url, node) = try Self.resolve(base, parts)
             guard node != nil else { throw FileFailure.notFound }
-            let review = try self.snapshot(url, path: prompt.path, text: prompt.action == .overwrite)
+            let review = try self.snapshot(url, path: prompt.path, text: prompt.action == .overwrite || prompt.action == .edit)
             if review.directory {
                 guard prompt.action == .delete else { throw FileFailure.unsupported }
                 guard try FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty else { throw FileFailure.notEmpty }
@@ -324,16 +325,61 @@ extension LocalFolder {
             return try access { base in
                 let (url, node) = try Self.resolve(base, parts)
                 guard node == .folder else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
-                let items = try Self.list(url).filter { Self.segments(Self.join(path, $0.name), root: false) != nil }
-                return FileReceipt(["path": path, "entries": items.prefix(200).map { Self.describe($0) },
-                                    "truncated": items.count > 200], count: items.count)
+                let visible = try Self.list(url).filter { Self.segments(Self.join(path, $0.name), root: false) != nil }
+                let filtered = visible.filter { Self.matchesKind($0.name, directory: $0.directory, kind: prompt.kind) }
+                let folderCount = filtered.filter(\.directory).count
+                let fileCount = filtered.count - folderCount
+                let totalSize = filtered.reduce(0) { $0 + ($1.directory ? 0 : $1.size) }
+                let desc = prompt.order == "desc"
+                let sorted = filtered.sorted { lhs, rhs in
+                    if lhs.directory != rhs.directory { return lhs.directory }
+                    let cmp: ComparisonResult
+                    switch prompt.sort {
+                    case "modified":
+                        let a = lhs.modified?.timeIntervalSince1970 ?? 0
+                        let b = rhs.modified?.timeIntervalSince1970 ?? 0
+                        cmp = a == b ? lhs.name.localizedCaseInsensitiveCompare(rhs.name) : (a < b ? .orderedAscending : .orderedDescending)
+                    case "size":
+                        let a = lhs.directory ? -1 : lhs.size
+                        let b = rhs.directory ? -1 : rhs.size
+                        cmp = a == b ? lhs.name.localizedCaseInsensitiveCompare(rhs.name) : (a < b ? .orderedAscending : .orderedDescending)
+                    default:
+                        cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                    }
+                    return desc ? cmp == .orderedDescending : cmp == .orderedAscending
+                }
+                let start = min(max(0, prompt.offset), sorted.count)
+                let end = min(start + max(1, min(200, prompt.limit)), sorted.count)
+                let page = Array(sorted[start..<end])
+                let hasMore = end < sorted.count
+                var body: [String: Any] = [
+                    "path": path,
+                    "total": sorted.count,
+                    "files": fileCount,
+                    "folders": folderCount,
+                    "total_size": totalSize,
+                    "offset": start,
+                    "limit": prompt.limit,
+                    "returned": page.count,
+                    "has_more": hasMore,
+                    "truncated": hasMore,
+                    "sort": prompt.sort,
+                    "order": prompt.order,
+                    "entries": page.map { Self.describe($0) }
+                ]
+                if hasMore { body["next_offset"] = end }
+                return FileReceipt(body, count: sorted.count)
             }
         case .search:
             let parts = try Self.parts(path, root: true)
             return try access { base in
                 let (url, node) = try Self.resolve(base, parts)
                 guard node == .folder else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
-                return try Self.search(url, path: path, query: prompt.query, kind: prompt.kind)
+                return try Self.search(
+                    url, path: path, query: prompt.query, kind: prompt.kind,
+                    modifiedWithinDays: prompt.modifiedWithinDays, sort: prompt.sort,
+                    offset: prompt.offset, limit: prompt.limit
+                )
             }
         case .read:
             let parts = try Self.parts(path, root: false)
@@ -343,7 +389,35 @@ extension LocalFolder {
                 let size = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
                 let (raw, truncated) = try Self.head(url, Self.textLimit)
                 guard let text = Self.text(truncated ? Self.trimPartial(raw) : raw) else { throw FileFailure.notText }
-                return FileReceipt(["path": path, "text": text, "size": max(size, raw.count), "truncated": truncated])
+                let lines = text.isEmpty ? [String]() : text.components(separatedBy: "\n")
+                let totalLines = lines.count
+                let from = max(0, prompt.startLine - 1)
+                let slice = from >= totalLines ? [String]() : Array(lines[from..<min(from + prompt.maxLines, totalLines)])
+                let endLine = slice.isEmpty ? from : from + slice.count
+                let hasMore = endLine < totalLines || truncated
+                return FileReceipt([
+                    "path": path,
+                    "text": slice.joined(separator: "\n"),
+                    "start_line": prompt.startLine,
+                    "end_line": endLine,
+                    "total_lines": totalLines,
+                    "has_more": hasMore,
+                    "size": max(size, raw.count),
+                    "truncated": truncated || hasMore
+                ])
+            }
+        case .open:
+            let parts = try Self.parts(path, root: false)
+            return try access { base in
+                let (url, node) = try Self.resolve(base, parts)
+                guard node == .file else { throw node == nil ? FileFailure.notFound : FileFailure.unsupported }
+                let previewDir = FileManager.default.temporaryDirectory
+                    .appending(path: "suyori-preview", directoryHint: .isDirectory)
+                    .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+                try FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
+                let copy = previewDir.appending(component: url.lastPathComponent)
+                try FileManager.default.copyItem(at: url, to: copy)
+                return FileReceipt(["status": "opened", "path": path], previewURL: copy)
             }
         case .create:
             let parts = try Self.parts(path, root: false)
@@ -367,6 +441,25 @@ extension LocalFolder {
                 catch CocoaError.fileWriteFileExists { throw FileFailure.exists }
                 guard try Self.node(url) == .folder else { throw FileFailure.unverified }
                 return FileReceipt(["status": "folder_created", "path": path])
+            }
+        case .edit:
+            let parts = try Self.parts(path, root: false)
+            guard let review = prompt.review, review.source == self, review.path == path, !review.directory,
+                  let originalData = review.original, let original = Self.text(originalData) else {
+                throw FileFailure.changed
+            }
+            guard let firstRange = original.range(of: prompt.oldText) else { throw FileFailure.notFoundInFile }
+            if original[firstRange.upperBound...].range(of: prompt.oldText) != nil {
+                throw FileFailure.ambiguousMatch
+            }
+            var updated = original
+            updated.replaceSubrange(firstRange, with: prompt.newText)
+            let data = try Self.payload(updated)
+            return try coordinate(parts, .forReplacing) { url, _, _ in
+                guard (try? self.snapshot(url, path: path, text: true)) == review else { throw FileFailure.changed }
+                try data.write(to: url, options: .atomic)
+                guard try Self.head(url, Self.textLimit) == (data, false) else { throw FileFailure.unverified }
+                return FileReceipt(["status": "edited", "path": path])
             }
         case .overwrite:
             let parts = try Self.parts(path, root: false)
@@ -414,19 +507,55 @@ extension LocalFolder {
     }
 
     private static let kinds: [String: Set<String>] = [
-        "audio": ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "wma", "ape", "mflac", "mgg", "qmc0", "qmc3",
-                  "qmcflac", "kgm", "ncm"],
-        "image": ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "dng"],
-        "video": ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp"],
-        "document": ["txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "rtf", "epub",
-                     "pages", "numbers", "key"],
+        "audio": ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "wma", "ape", "aiff", "alac", "mid",
+                  "mflac", "mflac0", "mgg", "mgg0", "mgg1", "mgg2", "qmc0", "qmc2", "qmc3", "qmcflac",
+                  "qmcogg", "kgm", "kgma", "kwm", "ncm", "uc"],
+        "image": ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "dng", "avif", "svg",
+                  "tif", "tiff", "raw", "arw", "cr2", "nef"],
+        "video": ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "flv", "ts"],
+        "document": ["txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "rtf",
+                     "epub", "mobi", "azw3", "pages", "numbers", "key", "wps", "et", "dps", "log", "xml",
+                     "yaml", "yml", "toml", "ini", "html", "htm", "css", "js", "ts", "py", "rs", "kt",
+                     "java", "swift", "c", "cpp", "h", "sh", "sql"],
     ]
 
-    // 广度优先按名称查找，最多检查 5000 项、256 个文件夹，返回 100 条相对路径。
-    private static func search(_ start: URL, path: String, query: String, kind: String) throws -> FileReceipt {
-        var queue = [(start, path)], index = 0, scanned = 0, truncated = false
-        var matches = [[String: Any]]()
-        let extensions = kinds[kind]
+    private static let aliases: [String: [String]] = [
+        "音乐": ["music", "qqmusic", "netease", "cloudmusic", "song", "audio"],
+        "歌曲": ["song", "music", "qqmusic", "netease", "audio"],
+        "微信": ["wechat", "micromsg", "weixin"],
+        "下载": ["download", "downloads"],
+        "截图": ["screenshot", "screenshots"],
+        "照片": ["dcim", "pictures", "camera", "photo"],
+        "图片": ["pictures", "dcim", "images", "screenshots"],
+        "视频": ["movies", "video", "dcim"],
+        "文档": ["documents", "docs", "download"],
+    ]
+
+    private static func matchesKind(_ name: String, directory: Bool, kind: String) -> Bool {
+        switch kind {
+        case "any": return true
+        case "folder": return directory
+        default:
+            let ext = (name as NSString).pathExtension.lowercased()
+            return !directory && kinds[kind]?.contains(ext) == true
+        }
+    }
+
+    // 广度优先多关键词与路径相关性召回：最多检查 10000 项、512 个文件夹，支持时间筛选、排序与分页。
+    private static func search(
+        _ start: URL, path: String, query: String, kind: String,
+        modifiedWithinDays: Int, sort: String, offset: Int, limit: Int
+    ) throws -> FileReceipt {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokenGroups: [[String]] = trimmed.isEmpty ? [] : trimmed.split(whereSeparator: \.isWhitespace).map { tok in
+            let s = String(tok)
+            return [s] + (aliases[s] ?? [])
+        }
+        let cutoff = modifiedWithinDays > 0 ? Date().addingTimeInterval(-Double(modifiedWithinDays) * 86400) : nil
+        struct Hit { let path: String; let entry: Entry; let score: Int }
+
+        var queue = [(start, path)], index = 0, scanned = 0, totalMatches = 0, truncated = false
+        var hits = [Hit]()
         scan: while index < queue.count {
             try Task.checkCancellation()
             let (folder, base) = queue[index]
@@ -439,33 +568,75 @@ extension LocalFolder {
                 continue
             }
             for item in items {
-                guard scanned < 5000 else { truncated = true; break scan }
+                guard scanned < 10000 else { truncated = true; break scan }
                 scanned += 1
                 let relative = join(base, item.name)
-                // 超出路径上限的条目无法再被引用。
                 guard relative.utf8.count <= 1024, relative.split(separator: "/").count <= 32 else {
                     truncated = true
                     continue
                 }
                 if item.directory {
-                    if queue.count < 256 { queue.append((folder.appending(component: item.name), relative)) }
+                    if queue.count < 512 { queue.append((folder.appending(component: item.name), relative)) }
                     else { truncated = true }
                 }
-                let wanted: Bool
-                switch kind {
-                case "any": wanted = true
-                case "folder": wanted = item.directory
-                default:
-                    let ext = (item.name as NSString).pathExtension.lowercased()
-                    wanted = !item.directory && extensions?.contains(ext) == true
+                guard matchesKind(item.name, directory: item.directory, kind: kind) else { continue }
+                if let cutoff, (item.modified ?? .distantPast) < cutoff { continue }
+                let lowerName = item.name.lowercased(), lowerPath = relative.lowercased()
+                var score = 1
+                var matched = true
+                for alts in tokenGroups {
+                    if alts.contains(where: { lowerName.contains($0) }) { score += 30 }
+                    else if alts.contains(where: { lowerPath.contains($0) }) { score += 12 }
+                    else { matched = false; break }
                 }
-                guard wanted, query.isEmpty || item.name.localizedCaseInsensitiveContains(query) else { continue }
-                guard matches.count < 100 else { truncated = true; break scan }
-                matches.append(describe(item, path: relative))
+                guard matched else { continue }
+                if !trimmed.isEmpty {
+                    if lowerName == trimmed { score += 100 }
+                    else if lowerName.hasPrefix(trimmed) { score += 60 }
+                }
+                if let mod = item.modified {
+                    let age = Date().timeIntervalSince(mod)
+                    if age <= 7 * 86400 { score += 15 } else if age <= 30 * 86400 { score += 8 }
+                }
+                totalMatches += 1
+                if hits.count < 2000 { hits.append(Hit(path: relative, entry: item, score: score)) }
+                else { truncated = true }
             }
         }
-        return FileReceipt(["matches": matches, "truncated": truncated, "scanned": scanned, "source": "files"],
-                           count: matches.count)
+        hits.sort { lhs, rhs in
+            switch sort {
+            case "modified":
+                let a = lhs.entry.modified?.timeIntervalSince1970 ?? 0
+                let b = rhs.entry.modified?.timeIntervalSince1970 ?? 0
+                return a == b ? lhs.path < rhs.path : a > b
+            case "size":
+                let a = lhs.entry.directory ? -1 : lhs.entry.size
+                let b = rhs.entry.directory ? -1 : rhs.entry.size
+                return a == b ? lhs.path < rhs.path : a > b
+            case "name":
+                return lhs.entry.name.localizedCaseInsensitiveCompare(rhs.entry.name) == .orderedAscending
+            default:
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return (lhs.entry.modified?.timeIntervalSince1970 ?? 0) > (rhs.entry.modified?.timeIntervalSince1970 ?? 0)
+            }
+        }
+        let startIdx = min(max(0, offset), hits.count)
+        let endIdx = min(startIdx + max(1, min(100, limit)), hits.count)
+        let page = Array(hits[startIdx..<endIdx])
+        let hasMore = endIdx < hits.count || truncated
+        var body: [String: Any] = [
+            "total_matches": totalMatches,
+            "offset": startIdx,
+            "limit": limit,
+            "returned": page.count,
+            "has_more": hasMore,
+            "truncated": truncated || endIdx < totalMatches,
+            "scanned": scanned,
+            "source": "files",
+            "matches": page.map { describe($0.entry, path: $0.path) }
+        ]
+        if endIdx < hits.count { body["next_offset"] = endIdx }
+        return FileReceipt(body, count: totalMatches)
     }
 }
 
@@ -474,6 +645,7 @@ enum FileFailure: String, Error {
     case permissionDenied = "permission_denied", noAccess = "no_access", notFound = "not_found", exists, changed
     case notText = "not_text", tooLarge = "too_large", notEmpty = "not_empty", unsupported, unverified, restored
     case unavailable, duplicateCall = "duplicate_call"
+    case notFoundInFile = "not_found_in_file", ambiguousMatch = "ambiguous_match", noApp = "no_app"
 
     init(_ error: Error) {
         if let failure = error as? FileFailure {
@@ -494,16 +666,20 @@ enum FileFailure: String, Error {
 
 // 交给模型的工具输出。只保存 JSON 文本，便于跨执行器传递。
 struct FileReceipt {
+    let rawObject: [String: Any]
     let output: String
     let error: String?
     var count: Int?
+    var previewURL: URL?
 
-    init(_ object: [String: Any], count: Int? = nil) {
+    init(_ object: [String: Any], count: Int? = nil, previewURL: URL? = nil) {
+        self.rawObject = object
         let data = (try? JSONSerialization.data(withJSONObject: object, options: .withoutEscapingSlashes))
             ?? Data(#"{"error":"unavailable"}"#.utf8)
         output = String(decoding: data, as: UTF8.self)
         error = object["error"] as? String
         self.count = count
+        self.previewURL = previewURL
     }
 
     init(error: FileFailure) { self.init(["error": error.rawValue]) }
@@ -511,11 +687,12 @@ struct FileReceipt {
 
 enum FileAction: String {
     case list = "list_files", search = "search_files", read = "read_text_file", create = "create_text_file"
-    case overwrite = "overwrite_text_file", folder = "make_folder", move = "move_file", delete = "delete_file"
+    case overwrite = "overwrite_text_file", edit = "edit_text_file", folder = "make_folder"
+    case move = "move_file", delete = "delete_file", open = "open_file"
 
-    var writes: Bool { self != .list && self != .search && self != .read }
-    // 覆盖和删除在提示时留快照，执行前核对。
-    var reviewed: Bool { self == .overwrite || self == .delete }
+    var writes: Bool { self != .list && self != .search && self != .read && self != .open }
+    // 覆盖、编辑和删除在提示时留快照，执行前核对。
+    var reviewed: Bool { self == .overwrite || self == .edit || self == .delete }
     var verb: String {
         switch self {
         case .list: "查看"
@@ -523,9 +700,11 @@ enum FileAction: String {
         case .read: "读取"
         case .create: "新建"
         case .overwrite: "覆盖"
+        case .edit: "编辑"
         case .folder: "新建文件夹"
         case .move: "移动"
         case .delete: "删除"
+        case .open: "打开"
         }
     }
 }
@@ -539,7 +718,16 @@ struct FilePrompt: Identifiable {
     var to = ""
     var query = ""
     var kind = "any"
+    var sort = "name"
+    var order = "asc"
+    var offset = 0
+    var limit = 100
+    var modifiedWithinDays = 0
+    var startLine = 1
+    var maxLines = 200
     var content = ""
+    var oldText = ""
+    var newText = ""
     var scope = "workspace"
     var review: LocalFolder.Review?
     let provider: Provider
@@ -552,29 +740,69 @@ extension FilePrompt {
               scope == "workspace" || scope == "device", let path = args["path"] as? String,
               LocalFolder.segments(path, root: action == .list || action == .search) != nil else { return nil }
         self.init(action: action, folder: folder, path: path, scope: scope, provider: provider)
-        var keys: Set<String> = ["scope", "path"]
+        var allowed: Set<String> = ["scope", "path"]
+        var required: Set<String> = ["scope", "path"]
         switch action {
+        case .list:
+            allowed.formUnion(["type", "sort", "order", "offset", "limit"])
+            let kind = args["type"] as? String ?? "any"
+            let sort = args["sort"] as? String ?? "name"
+            let order = args["order"] as? String ?? "asc"
+            let offset = args["offset"] as? Int ?? 0
+            let limit = args["limit"] as? Int ?? 100
+            guard ["any", "folder", "audio", "image", "video", "document"].contains(kind),
+                  ["name", "modified", "size"].contains(sort),
+                  ["asc", "desc"].contains(order),
+                  (0...100000).contains(offset), (1...200).contains(limit) else { return nil }
+            self.kind = kind; self.sort = sort; self.order = order; self.offset = offset; self.limit = limit
         case .search:
+            allowed.formUnion(["query", "type", "modified_within_days", "sort", "offset", "limit"])
+            required.formUnion(["query", "type"])
             guard let query = args["query"] as? String, let kind = args["type"] as? String,
-                  ["any", "folder", "audio", "image", "video", "document"].contains(kind),
-                  query.isEmpty || (query.utf8.count <= 255 && !query.hasPrefix("..") &&
-                                    LocalFolder.validName(query.hasPrefix(".") ? String(query.dropFirst()) : query))
-            else { return nil }
-            self.query = query
-            self.kind = kind
-            keys.formUnion(["query", "type"])
+                  ["any", "folder", "audio", "image", "video", "document"].contains(kind) else { return nil }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.unicodeScalars.contains(where: {
+                $0.properties.generalCategory == .control || (0x202A...0x202E).contains($0.value) ||
+                    (0x2066...0x2069).contains($0.value)
+            }), trimmed.utf8.count <= 255,
+                  trimmed.isEmpty || trimmed.split(whereSeparator: \.isWhitespace).allSatisfy({ tok in
+                      let s = String(tok)
+                      return !s.hasPrefix("..") && LocalFolder.validName(s.hasPrefix(".") ? String(s.dropFirst()) : s)
+                  }) else { return nil }
+            let days = args["modified_within_days"] as? Int ?? 0
+            let sort = args["sort"] as? String ?? "relevance"
+            let offset = args["offset"] as? Int ?? 0
+            let limit = args["limit"] as? Int ?? 50
+            guard (0...3650).contains(days), ["relevance", "modified", "size", "name"].contains(sort),
+                  (0...100000).contains(offset), (1...100).contains(limit) else { return nil }
+            self.query = trimmed; self.kind = kind; self.modifiedWithinDays = days
+            self.sort = sort; self.offset = offset; self.limit = limit
+        case .read:
+            allowed.formUnion(["start_line", "max_lines"])
+            let startLine = args["start_line"] as? Int ?? 1
+            let maxLines = args["max_lines"] as? Int ?? 200
+            guard (1...1000000).contains(startLine), (1...500).contains(maxLines) else { return nil }
+            self.startLine = startLine; self.maxLines = maxLines
         case .create, .overwrite:
             guard let content = args["content"] as? String else { return nil }
             self.content = content
-            keys.insert("content")
+            allowed.insert("content"); required.insert("content")
+        case .edit:
+            guard let oldText = args["old_text"] as? String, let newText = args["new_text"] as? String,
+                  !oldText.isEmpty, oldText != newText,
+                  oldText.utf8.count <= LocalFolder.patchLimit, newText.utf8.count <= LocalFolder.patchLimit,
+                  !oldText.contains("\0"), !newText.contains("\0") else { return nil }
+            self.oldText = oldText; self.newText = newText
+            allowed.formUnion(["old_text", "new_text"]); required.formUnion(["old_text", "new_text"])
         case .move:
             guard let to = args["to"] as? String, LocalFolder.segments(to, root: false) != nil,
                   to != path, !to.hasPrefix(path + "/") else { return nil }
             self.to = to
-            keys.insert("to")
+            allowed.insert("to"); required.insert("to")
         default: break
         }
-        guard Set(args.keys) == keys else { return nil }
+        let actual = Set(args.keys)
+        guard actual.isSuperset(of: required), allowed.isSuperset(of: actual) else { return nil }
     }
 
     // 记录行和确认标题。长路径截短，避免超出操作记录长度。

@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build and release (e.g. v0.1.0-preview.16)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      build: ${{ steps.info.outputs.build }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: info
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' apps/android/app/build.gradle.kts | head -n1)
+          BUILD=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' apps/android/app/build.gradle.kts | head -n1)
+          PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/docker.sh core
+
+  android:
+    runs-on: ubuntu-latest
+    needs: [meta, core]
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/docker.sh android
+      - name: Stage Android APK
+        run: |
+          mkdir -p dist
+          cp target/docker/android/app-debug.apk "dist/suyori-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.build }}-android-debug.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          if-no-files-found: error
+          path: dist/*.apk
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    needs: [meta, core]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build unsigned iOS IPA and arm64 Simulator ZIP
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          BUILD="${{ needs.meta.outputs.build }}"
+          mkdir -p dist
+
+          # 1. 未签名真机 Release IPA
+          xcodebuild -project apps/ios/MobileAgent.xcodeproj -scheme MobileAgent \
+            -configuration Release -sdk iphoneos -arch arm64 \
+            -derivedDataPath target/ios-device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+          rm -rf target/ipa-stage
+          mkdir -p target/ipa-stage/Payload
+          cp -R target/ios-device/Build/Products/Release-iphoneos/MobileAgent.app target/ipa-stage/Payload/
+          (cd target/ipa-stage && zip -qr "$GITHUB_WORKSPACE/dist/suyori-${VERSION}-${BUILD}-ios-unsigned.ipa" Payload)
+
+          # 2. Apple Silicon 模拟器 Release ZIP
+          xcodebuild -project apps/ios/MobileAgent.xcodeproj -scheme MobileAgent \
+            -configuration Release -sdk iphonesimulator -arch arm64 \
+            -derivedDataPath target/ios-sim \
+            ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+            build
+          (cd target/ios-sim/Build/Products/Release-iphonesimulator && zip -qr "$GITHUB_WORKSPACE/dist/suyori-${VERSION}-${BUILD}-ios-simulator-arm64.zip" MobileAgent.app)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          if-no-files-found: error
+          path: |
+            dist/*.ipa
+            dist/*.zip
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [meta, android, ios]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and build-manifest.json
+        run: |
+          cd dist
+          sha256sum suyori-* > SHA256SUMS
+          python3 - <<'PY'
+          import hashlib, json, os, glob
+          artifacts = []
+          for name in sorted(glob.glob("suyori-*")):
+              data = open(name, "rb").read()
+              artifacts.append({
+                  "name": name,
+                  "bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              })
+          manifest = {
+              "source_commit": os.environ["GITHUB_SHA"],
+              "version": os.environ["REL_VERSION"],
+              "build": int(os.environ["REL_BUILD"]),
+              "artifacts": artifacts,
+              "android_signing": "debug",
+              "ios_device_signing": "unsigned",
+              "ios_simulator": "Release arm64, no test plugins",
+          }
+          with open("build-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+        env:
+          REL_VERSION: ${{ needs.meta.outputs.version }}
+          REL_BUILD: ${{ needs.meta.outputs.build }}
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## 下载
+
+          - **[Android APK](https://github.com/${{ github.repository }}/releases/download/${TAG}/suyori-${VERSION}-${BUILD}-android-debug.apk)**　Android 8.0+，调试签名。
+          - **[iPhone IPA](https://github.com/${{ github.repository }}/releases/download/${TAG}/suyori-${VERSION}-${BUILD}-ios-unsigned.ipa)**　iOS 17+，安装前需自行签名。
+          - **[iOS 模拟器 ZIP](https://github.com/${{ github.repository }}/releases/download/${TAG}/suyori-${VERSION}-${BUILD}-ios-simulator-arm64.zip)**　适用于 Apple Silicon Mac。
+
+          由 GitHub Actions 自动构建（源码 \`${GITHUB_SHA:0:7}\`）。
+          EOF
+          sed -i 's/^          //' release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            EXTRA=""
+            if [[ "$PRERELEASE" == "true" ]]; then
+              EXTRA="--prerelease"
+            fi
+            gh release create "$TAG" dist/* \
+              --title "Suyori ${VERSION} · Preview ${BUILD} · Android + iOS" \
+              --notes-file release-notes.md \
+              $EXTRA
+          fi

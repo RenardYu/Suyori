@@ -142,17 +142,25 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
     Text(prompt.place + if (action.path.isEmpty()) "" else "  /  " + action.path, color = quiet, fontSize = 13.sp,
         maxLines = 3, overflow = TextOverflow.Ellipsis)
     when (action) {
-        is DeviceAction.FindFiles -> Text("在子文件夹中查找，把最多 100 条匹配项的路径、大小和修改时间发给 $model。",
+        is DeviceAction.FindFiles -> Text("在子文件夹中查找，把匹配的相对路径、总数、大小和修改时间发给 $model。",
             color = quiet, fontSize = 13.sp)
-        is DeviceAction.ListFiles -> Text("把这个文件夹中最多 200 项的名称、大小和修改时间发给 $model。",
+        is DeviceAction.ListFiles -> Text("把这个文件夹的统计数量和本页条目的名称、大小、修改时间发给 $model。",
             color = quiet, fontSize = 13.sp)
-        is DeviceAction.ReadFile -> Text("把文件开头最多 64 KiB 的正文发给 $model。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.ReadFile -> Text("把文件指定行范围（最多 64 KiB）的正文发给 $model。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.OpenFile -> Text("使用手机已安装的系统应用打开或播放此文件，不会把文件内容发给 $model。",
+            color = quiet, fontSize = 13.sp)
         is DeviceAction.CreateFile -> {
             FileText(action.content)
             Text("只新建，不覆盖同名文件。", color = quiet, fontSize = 13.sp)
         }
         is DeviceAction.MakeFolder -> Text("在上一级文件夹中新建这个文件夹。", color = quiet, fontSize = 13.sp)
         is DeviceAction.Move -> Text("移到「" + action.to + "」。遇到同名项目会停止，不覆盖。", color = quiet, fontSize = 13.sp)
+        is DeviceAction.EditFile -> {
+            Text("替换前", color = quiet)
+            FileText(action.oldText)
+            Text("替换后", color = quiet)
+            FileText(action.newText)
+        }
         is DeviceAction.Overwrite -> {
             prompt.snapshot?.original?.let {
                 Text("原文（仅本机预览）", color = quiet)
@@ -184,12 +192,18 @@ internal fun FilePrompt(store: Workspace, prompt: ToolPrompt, action: DeviceActi
         is DeviceAction.CreateFile, is DeviceAction.MakeFolder -> "新建"
         is DeviceAction.Delete -> "确认删除"
         is DeviceAction.Move -> "移动"
+        is DeviceAction.EditFile -> "应用修改"
         is DeviceAction.Overwrite -> "覆盖文件"
+        is DeviceAction.OpenFile -> "打开文件"
         is DeviceAction.ReadFile -> "发送正文"
         is DeviceAction.ListFiles -> "发送列表"
         is DeviceAction.FindFiles -> "允许查找"
     }
-    val decline = if (action is DeviceAction.Write) "不" + action.verb else "不发送"
+    val decline = when (action) {
+        is DeviceAction.Write -> "不" + action.verb
+        is DeviceAction.OpenFile -> "不打开"
+        else -> "不发送"
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Button({ if (store.tool === prompt) prompt.confirm() }, colors = if (destructive) ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.buttonColors()) {

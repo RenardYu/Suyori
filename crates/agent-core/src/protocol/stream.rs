@@ -1,4 +1,5 @@
-use crate::{messages, provider::Failure};
+use crate::protocol::provider::Failure;
+use crate::runtime::messages;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -127,10 +128,13 @@ impl State {
 }
 
 pub fn receive(tx: &Transaction<'_>, id: i64, seq: u32, frame: &str) -> rusqlite::Result<Value> {
-    let row:Option<(String,String,String)> = tx.query_row(
-        "SELECT api, stream_state, kind FROM tasks WHERE id=? AND status='planning' AND stream_state IS NOT NULL",
-        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
-    ).optional()?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT api, stream_state, kind FROM tasks WHERE id=? AND status='planning' AND stream_state IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
     let Some((api, raw, kind)) = row else {
         return Ok(json!({"error":"任务已结束"}));
     };

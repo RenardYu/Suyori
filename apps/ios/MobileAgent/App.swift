@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 let accent = Color(red: 0.196, green: 0.384, blue: 0.93)
@@ -14,7 +15,7 @@ struct MobileAgentApp: App {
 }
 
 enum Panel: String, Identifiable {
-    case models, access, files
+    case models, access, files, logs
     var id: String { rawValue }
 }
 
@@ -79,8 +80,10 @@ private struct Home: View {
             case .models: Settings(store: store)
             case .access: AccessSheet(store: store)
             case .files: FilesView(store: store)
+            case .logs: DiagnosticsSheet(store: store)
             }
         }
+        .quickLookPreview($store.openedFileURL)
         .alert("提示", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("知道了") { store.error = nil }
         } message: { Text(store.error ?? "") }

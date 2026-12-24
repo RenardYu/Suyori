@@ -1,6 +1,7 @@
 package dev.mobileagent
 
 import android.Manifest.permission
+import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -16,6 +17,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.system.Os
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileDescriptor
 import java.io.InputStream
@@ -25,18 +27,21 @@ import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 
-// 与 Rust 核心一致：单次文本读写上限和每次发送的工具调用上限。
+// 与 Rust 核心一致：单次文本读写上限、局部补丁上限和每次发送的工具调用上限。
 internal const val TEXT_LIMIT = 65536
-internal const val AGENT_STEPS = 16
+internal const val PATCH_LIMIT = 32768
+internal const val AGENT_STEPS = 20
 
 // 失败码直接作为工具回执交给模型，不附带系统异常文本。
 internal class FileError(val code: String) : Exception(code)
@@ -53,12 +58,22 @@ internal enum class Scope(val key: String, val title: String) {
 internal enum class FileKind(val key: String, val title: String, private val extensions: Set<String> = emptySet()) {
     ANY("any", "文件或文件夹"),
     FOLDER("folder", "文件夹"),
-    AUDIO("audio", "音频", setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "wma", "ape", "mflac", "mgg",
-        "qmc0", "qmc3", "qmcflac", "kgm", "ncm")),
-    IMAGE("image", "图片", setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "dng")),
-    VIDEO("video", "视频", setOf("mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp")),
-    DOCUMENT("document", "文档", setOf("txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv",
-        "json", "rtf", "epub", "pages", "numbers", "key"));
+    AUDIO("audio", "音频", setOf(
+        "mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "wma", "ape", "aiff", "alac", "mid",
+        "mflac", "mflac0", "mgg", "mgg0", "mgg1", "mgg2", "qmc0", "qmc2", "qmc3", "qmcflac",
+        "qmcogg", "kgm", "kgma", "kwm", "ncm", "uc"
+    )),
+    IMAGE("image", "图片", setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "dng", "avif", "svg",
+        "tif", "tiff", "raw", "arw", "cr2", "nef"
+    )),
+    VIDEO("video", "视频", setOf("mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "flv", "ts")),
+    DOCUMENT("document", "文档", setOf(
+        "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "rtf",
+        "epub", "mobi", "azw3", "pages", "numbers", "key", "wps", "et", "dps", "log", "xml",
+        "yaml", "yml", "toml", "ini", "html", "htm", "css", "js", "ts", "py", "rs", "kt",
+        "java", "swift", "c", "cpp", "h", "sh", "sql"
+    ));
 
     fun matches(name: String, directory: Boolean) = when (this) {
         ANY -> true
@@ -71,6 +86,18 @@ internal enum class FileKind(val key: String, val title: String, private val ext
     }
 }
 
+private val encryptedAudioExtensions = setOf(
+    "mgg", "mgg0", "mgg1", "mgg2", "mflac", "mflac0", "qmc0", "qmc2", "qmc3", "qmcflac",
+    "qmcogg", "kgm", "kgma", "kwm", "ncm", "uc"
+)
+
+internal fun isEncryptedAudioName(name: String): Boolean {
+    val lower = name.lowercase()
+    val ext = lower.substringAfterLast('.', "")
+    if (ext in encryptedAudioExtensions) return true
+    return lower.contains(".mgg") || lower.contains(".mflac") || lower.contains(".qmc")
+}
+
 private val invalidName = Regex("""[/\\:\p{Cc}\u202a-\u202e\u2066-\u2069]""")
 
 // 每段都必须是可见名称，不能是隐藏项、上级目录或带控制字符的名称。
@@ -80,6 +107,17 @@ internal fun validName(name: String) = name.isNotEmpty() && name == name.trim() 
 internal fun validPath(path: String, root: Boolean = false): Boolean =
     if (path.isEmpty()) root
     else path.toByteArray().size <= 1024 && path.split('/').let { it.size <= 32 && it.all(::validName) }
+
+// 搜索词支持空格分隔的多关键词片段，允许单个前导点（如 .pdf），禁止控制字符与路径分隔符。
+internal fun validQuery(query: String): Boolean {
+    if (query.any { Character.isISOControl(it) || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }) return false
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed.toByteArray().size > 255) return false
+    return trimmed.split(Regex("\\s+")).all { token ->
+        !token.startsWith("..") && validName(token.removePrefix("."))
+    }
+}
 
 internal fun parentOf(path: String) = path.substringBeforeLast('/', "")
 internal fun nameOf(path: String) = path.substringAfterLast('/')
@@ -101,15 +139,138 @@ private fun describe(key: String, value: String, directory: Boolean, size: Long?
     return item
 }
 
-private fun found(matches: JSONArray, truncated: Boolean, scanned: Int, source: String) =
-    JSONObject().put("matches", matches).put("truncated", truncated).put("scanned", scanned).put("source", source)
-
-private val successes = setOf("created", "overwritten", "folder_created", "moved", "deleted")
+private val successes = setOf("created", "overwritten", "edited", "folder_created", "moved", "deleted", "opened")
 
 // 成功回执带路径，其他状态作为错误码回传。
 internal fun outcome(status: String, path: String, to: String? = null): JSONObject =
     if (status in successes) JSONObject().put("status", status).put("path", path).also { if (to != null) it.put("to", to) }
     else JSONObject().put("error", status)
+
+// 检索召回增强：常见手机目录中英文同义词映射，支持按多关键词在文件名与相对路径上打分召回。
+private val folderAliases: Map<String, List<String>> = mapOf(
+    "音乐" to listOf("music", "qqmusic", "netease", "cloudmusic", "kgmusic", "song", "audio"),
+    "歌曲" to listOf("song", "music", "qqmusic", "netease", "audio"),
+    "qq音乐" to listOf("qqmusic", "music/qqmusic"),
+    "网易云" to listOf("netease", "cloudmusic"),
+    "酷狗" to listOf("kgmusic", "kugou"),
+    "微信" to listOf("wechat", "micromsg", "weixin"),
+    "下载" to listOf("download", "downloads"),
+    "截图" to listOf("screenshot", "screenshots"),
+    "照片" to listOf("dcim", "pictures", "camera", "photo"),
+    "图片" to listOf("pictures", "dcim", "images", "screenshots"),
+    "相册" to listOf("dcim", "pictures", "camera"),
+    "视频" to listOf("movies", "video", "dcim"),
+    "文档" to listOf("documents", "docs", "download")
+)
+
+private data class QueryMatcher(val raw: String, val tokens: List<List<String>>, val cutoffMillis: Long?) {
+    companion object {
+        fun build(query: String, modifiedWithinDays: Int): QueryMatcher {
+            val trimmed = query.trim().lowercase()
+            val tokens = if (trimmed.isEmpty()) emptyList() else trimmed.split(Regex("\\s+")).map { token ->
+                val alts = mutableListOf(token)
+                folderAliases[token]?.let { alts.addAll(it) }
+                alts
+            }
+            val cutoff = if (modifiedWithinDays > 0) {
+                System.currentTimeMillis() - modifiedWithinDays.toLong() * 86_400_000L
+            } else null
+            return QueryMatcher(trimmed, tokens, cutoff)
+        }
+    }
+
+    fun score(name: String, relativePath: String, modified: Long?): Int {
+        if (cutoffMillis != null) {
+            val ts = modified ?: 0L
+            if (ts < cutoffMillis) return -1
+        }
+        val lowerName = name.lowercase()
+        val lowerPath = relativePath.lowercase()
+        var score = 1
+        if (tokens.isNotEmpty()) {
+            for (alts in tokens) {
+                val nameHit = alts.any { lowerName.contains(it) }
+                val pathHit = !nameHit && alts.any { lowerPath.contains(it) }
+                if (!nameHit && !pathHit) return -1
+                score += if (nameHit) 30 else 12
+            }
+            if (lowerName == raw) score += 100
+            else if (lowerName.startsWith(raw)) score += 60
+        }
+        // 新鲜度加分：近 7 天 +15，近 30 天 +8
+        if (modified != null && modified > 0) {
+            val age = System.currentTimeMillis() - modified
+            if (age <= 7L * 86_400_000L) score += 15
+            else if (age <= 30L * 86_400_000L) score += 8
+        }
+        return score
+    }
+}
+
+private data class ScoredHit(
+    val path: String,
+    val name: String,
+    val directory: Boolean,
+    val size: Long?,
+    val modified: Long?,
+    val score: Int
+)
+
+private fun buildSearchResponse(
+    hits: MutableList<ScoredHit>,
+    totalMatches: Int,
+    sort: String,
+    offset: Int,
+    limit: Int,
+    truncated: Boolean,
+    scanned: Int,
+    source: String
+): JSONObject {
+    val comparator = when (sort) {
+        "modified" -> compareByDescending<ScoredHit> { it.modified ?: 0L }.thenBy { it.path.lowercase() }
+        "size" -> compareByDescending<ScoredHit> { it.size ?: -1L }.thenBy { it.path.lowercase() }
+        "name" -> compareBy<ScoredHit> { it.name.lowercase() }.thenBy { it.path.lowercase() }
+        else -> compareByDescending<ScoredHit> { it.score }
+            .thenByDescending { it.modified ?: 0L }
+            .thenBy { it.path.lowercase() }
+    }
+    hits.sortWith(comparator)
+    val page = if (offset >= hits.size) emptyList() else hits.subList(offset, minOf(offset + limit, hits.size))
+    val matches = JSONArray()
+    page.forEach { matches.put(describe("path", it.path, it.directory, it.size, it.modified)) }
+    val hasMore = offset + page.size < hits.size || truncated
+    val result = JSONObject()
+        .put("total_matches", totalMatches)
+        .put("offset", offset)
+        .put("limit", limit)
+        .put("returned", page.size)
+        .put("has_more", hasMore)
+        .put("truncated", truncated || offset + page.size < totalMatches)
+        .put("scanned", scanned)
+        .put("source", source)
+        .put("matches", matches)
+    if (offset + page.size < hits.size) result.put("next_offset", offset + page.size)
+    return result
+}
+
+private fun formatLinesPage(path: String, text: String, size: Long?, rawTruncated: Boolean, startLine: Int, maxLines: Int): JSONObject {
+    val lines = if (text.isEmpty()) emptyList() else text.split('\n')
+    val totalLines = lines.size
+    val from = (startLine - 1).coerceAtLeast(0)
+    val slice = if (from >= totalLines) emptyList() else lines.subList(from, minOf(from + maxLines, totalLines))
+    val endLine = if (slice.isEmpty()) from else from + slice.size
+    val hasMore = endLine < totalLines || rawTruncated
+    val out = JSONObject()
+        .put("path", path)
+        .put("text", slice.joinToString("\n"))
+        .put("start_line", startLine)
+        .put("end_line", endLine)
+        .put("total_lines", totalLines)
+        .put("has_more", hasMore)
+        .put("truncated", rawTruncated || hasMore)
+    if (size != null) out.put("size", size)
+    return out
+}
 
 // 最多读取 64 KiB。超出时只返回前缀并标记截断。
 internal fun readLimited(open: () -> InputStream?): Pair<ByteArray, Boolean> {
@@ -195,29 +356,70 @@ internal fun overwriteThrough(descriptor: ParcelFileDescriptor?, original: ByteA
     }
 }
 
+private fun applyPatch(original: String, oldText: String, newText: String): String {
+    val first = original.indexOf(oldText)
+    if (first < 0) throw FileError("not_found_in_file")
+    if (original.indexOf(oldText, first + 1) >= 0) throw FileError("ambiguous_match")
+    val updated = original.substring(0, first) + newText + original.substring(first + oldText.length)
+    if (updated.toByteArray().size > TEXT_LIMIT) throw FileError("too_large")
+    return updated
+}
+
+private fun mimeOf(name: String): String {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when {
+        ext in encryptedAudioExtensions -> "audio/*"
+        else -> "*/*"
+    }
+}
+
+private fun launchViewer(context: Context, uri: Uri, name: String, path: String): JSONObject {
+    val mime = mimeOf(name)
+    val intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, mime)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    return try {
+        context.startActivity(intent)
+        JSONObject().put("status", "opened").put("path", path).put("mime", mime)
+    } catch (_: ActivityNotFoundException) {
+        val res = JSONObject().put("error", "no_app").put("path", path).put("mime", mime)
+        if (isEncryptedAudioName(name)) {
+            res.put("encrypted_audio", true)
+                .put("hint", "该文件为音乐 App 加密下载格式，系统默认播放器无法解码，需在原音乐 App 内播放。")
+        }
+        res
+    }
+}
+
 // 确认时的目标快照。执行前再次比对，期间被替换或改写就停止。
 internal data class FileSnapshot(val path: String, val directory: Boolean, val size: Long?, val identity: String,
                              val original: String?)
 
 // 工具的操作根目录。模型只提供相对路径，根目录由宿主在主线程固定。
 internal abstract class AgentRoot(val title: String) {
-    abstract fun list(path: String): JSONObject
-    abstract suspend fun search(path: String, query: String, kind: FileKind): JSONObject
-    abstract fun read(path: String): JSONObject
+    abstract fun list(path: String, kind: FileKind = FileKind.ANY, sort: String = "name",
+                      order: String = "asc", offset: Int = 0, limit: Int = 100): JSONObject
+    abstract suspend fun search(path: String, query: String, kind: FileKind,
+                                modifiedWithinDays: Int = 0, sort: String = "relevance",
+                                offset: Int = 0, limit: Int = 50): JSONObject
+    abstract fun read(path: String, startLine: Int = 1, maxLines: Int = 200): JSONObject
     abstract fun snapshot(path: String, text: Boolean): FileSnapshot
     abstract fun create(path: String, content: String): JSONObject
     abstract fun mkdir(path: String): JSONObject
     abstract fun move(path: String, to: String): JSONObject
     abstract fun overwrite(snapshot: FileSnapshot, content: String): JSONObject
+    abstract fun edit(snapshot: FileSnapshot, oldText: String, newText: String): JSONObject
     abstract fun delete(snapshot: FileSnapshot): JSONObject
+    abstract fun open(context: Context, path: String): JSONObject
 
-    suspend fun run(action: DeviceAction.Files, snapshot: FileSnapshot?): JSONObject {
+    suspend fun run(context: Context, action: DeviceAction.Files, snapshot: FileSnapshot?): JSONObject {
         val root = action is DeviceAction.ListFiles || action is DeviceAction.FindFiles
         if (!validPath(action.path, root)) throw FileError("invalid")
         return when (action) {
-            is DeviceAction.ListFiles -> list(action.path)
-            is DeviceAction.FindFiles -> search(action.path, action.query, action.kind)
-            is DeviceAction.ReadFile -> read(action.path)
+            is DeviceAction.ListFiles -> list(action.path, action.kind, action.sort, action.order, action.offset, action.limit)
+            is DeviceAction.FindFiles -> search(action.path, action.query, action.kind, action.modifiedWithinDays,
+                action.sort, action.offset, action.limit)
+            is DeviceAction.ReadFile -> read(action.path, action.startLine, action.maxLines)
             is DeviceAction.CreateFile -> {
                 if (action.content.toByteArray().size > TEXT_LIMIT) throw FileError("too_large")
                 create(action.path, action.content)
@@ -235,13 +437,23 @@ internal abstract class AgentRoot(val title: String) {
                 if (action.content.toByteArray().size > TEXT_LIMIT) throw FileError("too_large")
                 overwrite(target, action.content)
             }
+            is DeviceAction.EditFile -> {
+                val target = checkNotNull(snapshot)
+                check(target.path == action.path)
+                edit(target, action.oldText, action.newText)
+            }
             is DeviceAction.Delete -> {
                 val target = checkNotNull(snapshot)
                 check(target.path == action.path)
                 delete(target)
             }
+            is DeviceAction.OpenFile -> open(context, action.path)
         }
     }
+
+    // 兼容旧测试签名。
+    suspend fun run(action: DeviceAction.Files, snapshot: FileSnapshot?): JSONObject =
+        run(android.content.ContextWrapper(null), action, snapshot)
 
     companion object {
         fun of(context: Context, folder: LocalFolder): AgentRoot =
@@ -291,26 +503,68 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         if (shared) runCatching { MediaScannerConnection.scanFile(context, files.map { it.path }.toTypedArray(), null, null) }
     }
 
-    override fun list(path: String): JSONObject {
+    override fun list(path: String, kind: FileKind, sort: String, order: String, offset: Int, limit: Int): JSONObject {
         val folder = resolve(path)
         requireDirectory(folder)
-        val items = (folder.listFiles() ?: throw FileError("no_access")).filter(::visible)
-            .sortedWith(compareBy<File>({ !directory(it) }, { it.name.lowercase() }))
+        val allVisible = (folder.listFiles() ?: throw FileError("no_access")).filter(::visible)
+        val filtered = allVisible.filter { kind.matches(it.name, directory(it)) }
+        var folderCount = 0
+        var fileCount = 0
+        var totalSize = 0L
+        for (f in filtered) {
+            if (directory(f)) folderCount++
+            else {
+                fileCount++
+                totalSize += f.length()
+            }
+        }
+        val desc = order == "desc"
+        val baseComparator = when (sort) {
+            "modified" -> compareBy<File> { it.lastModified() }.thenBy { it.name.lowercase() }
+            "size" -> compareBy<File> { if (directory(it)) -1L else it.length() }.thenBy { it.name.lowercase() }
+            else -> compareBy<File> { it.name.lowercase() }
+        }
+        val sorted = filtered.sortedWith(
+            compareBy<File> { !directory(it) }.then(if (desc) baseComparator.reversed() else baseComparator)
+        )
+        val clampedLimit = limit.coerceIn(1, 200)
+        val page = if (offset >= sorted.size) emptyList() else sorted.subList(offset, minOf(offset + clampedLimit, sorted.size))
         val entries = JSONArray()
-        items.take(200).forEach { entries.put(item(it, "name", it.name)) }
-        return JSONObject().put("path", path).put("entries", entries).put("truncated", items.size > 200)
+        page.forEach { entries.put(item(it, "name", it.name)) }
+        val hasMore = offset + page.size < sorted.size
+        val result = JSONObject()
+            .put("path", path)
+            .put("total", sorted.size)
+            .put("files", fileCount)
+            .put("folders", folderCount)
+            .put("total_size", totalSize)
+            .put("offset", offset)
+            .put("limit", clampedLimit)
+            .put("returned", page.size)
+            .put("has_more", hasMore)
+            .put("truncated", hasMore)
+            .put("sort", sort)
+            .put("order", order)
+            .put("entries", entries)
+        if (hasMore) result.put("next_offset", offset + page.size)
+        return result
     }
 
-    override suspend fun search(path: String, query: String, kind: FileKind): JSONObject {
+    override suspend fun search(path: String, query: String, kind: FileKind,
+                                modifiedWithinDays: Int, sort: String, offset: Int, limit: Int): JSONObject {
         val start = resolve(path)
         requireDirectory(start)
+        val matcher = QueryMatcher.build(query, modifiedWithinDays)
         val queue = ArrayDeque<File>()
         queue.add(start)
-        val matches = JSONArray()
-        var budget = if (shared) 20000 else 5000
-        var folders = if (shared) 1999 else 255
+        val hits = mutableListOf<ScoredHit>()
+        var budget = if (shared) 50000 else 10000
+        var folders = if (shared) 3999 else 511
         var scanned = 0
+        var totalMatches = 0
         var truncated = false
+        val maxRetained = 2000
+
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val folder = queue.removeFirst()
@@ -321,28 +575,39 @@ internal class FileRoot(private val context: Context, base: File, title: String,
                 continue
             }
             for (child in items) {
-                if (budget-- <= 0) return found(matches, true, scanned, "files")
+                if (budget-- <= 0) {
+                    truncated = true
+                    return buildSearchResponse(hits, totalMatches, sort, offset, limit, true, scanned, "files")
+                }
                 scanned++
                 if (!visible(child)) continue
                 val isDirectory = directory(child)
                 if (isDirectory) {
                     if (folders-- > 0) queue.add(child) else truncated = true
                 }
-                if (child.name.contains(query, ignoreCase = true) && kind.matches(child.name, isDirectory)) {
-                    if (matches.length() == 100) return found(matches, true, scanned, "files")
-                    matches.put(item(child, "path", relative(child)))
+                if (!kind.matches(child.name, isDirectory)) continue
+                val rel = relative(child)
+                val mod = child.lastModified()
+                val score = matcher.score(child.name, rel, mod)
+                if (score >= 0) {
+                    totalMatches++
+                    if (hits.size < maxRetained) {
+                        hits.add(ScoredHit(rel, child.name, isDirectory, if (isDirectory) null else child.length(), mod, score))
+                    } else {
+                        truncated = true
+                    }
                 }
             }
         }
-        return found(matches, truncated, scanned, "files")
+        return buildSearchResponse(hits, totalMatches, sort, offset, limit, truncated, scanned, "files")
     }
 
-    override fun read(path: String): JSONObject {
+    override fun read(path: String, startLine: Int, maxLines: Int): JSONObject {
         val file = resolve(path)
         if (!regular(file)) throw FileError(if (directory(file)) "unsupported" else "not_found")
         val (data, truncated) = readLimited { file.inputStream() }
-        return JSONObject().put("path", path).put("text", decodeText(data, truncated))
-            .put("size", file.length()).put("truncated", truncated)
+        val text = decodeText(data, truncated)
+        return formatLinesPage(path, text, file.length(), truncated, startLine, maxLines)
     }
 
     override fun snapshot(path: String, text: Boolean): FileSnapshot {
@@ -409,6 +674,16 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         return outcome(status, snapshot.path)
     }
 
+    override fun edit(snapshot: FileSnapshot, oldText: String, newText: String): JSONObject {
+        val updated = applyPatch(checkNotNull(snapshot.original), oldText, newText)
+        val file = resolve(snapshot.path)
+        if (!regular(file) || identity(file) != snapshot.identity) return outcome("changed", snapshot.path)
+        val status = overwriteThrough(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE),
+            snapshot.original.toByteArray(), updated.toByteArray()) { readLimited { file.inputStream() } }
+        scan(file)
+        return outcome(if (status == "overwritten") "edited" else status, snapshot.path)
+    }
+
     override fun delete(snapshot: FileSnapshot): JSONObject {
         val file = resolve(snapshot.path)
         if (!exists(file) || directory(file) != snapshot.directory || identity(file) != snapshot.identity) {
@@ -418,6 +693,24 @@ internal class FileRoot(private val context: Context, base: File, title: String,
         catch (_: DirectoryNotEmptyException) { return outcome("not_empty", snapshot.path) }
         scan(file)
         return outcome(if (exists(file)) "unverified" else "deleted", snapshot.path)
+    }
+
+    override fun open(context: Context, path: String): JSONObject {
+        val file = resolve(path)
+        if (!regular(file)) throw FileError(if (directory(file)) "unsupported" else "not_found")
+        val authority = "${context.packageName}.fileprovider"
+        val shareable = if (shared) {
+            file
+        } else {
+            // 私有工作区不直接暴露 noBackupFilesDir，复制只读副本到缓存预览目录再生成安全 URI。
+            val previewDir = File(context.cacheDir, "preview/${UUID.randomUUID()}").apply { mkdirs() }
+            val copy = File(previewDir, file.name)
+            Files.copy(file.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            copy
+        }
+        val uri = try { FileProvider.getUriForFile(context, authority, shareable) }
+            catch (_: Exception) { throw FileError("unsupported") }
+        return launchViewer(context, uri, file.name, path)
     }
 }
 
@@ -448,24 +741,66 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
     private fun item(entry: FolderEntry, key: String, value: String) =
         describe(key, value, entry.directory, entry.size, entry.modified)
 
-    override fun list(path: String): JSONObject {
-        val items = folderAt(path).children(resolver).filter { validName(it.name) && validPath(join(path, it.name)) }
-            .sortedWith(compareBy<FolderEntry>({ !it.directory }, { it.name.lowercase() }))
+    override fun list(path: String, kind: FileKind, sort: String, order: String, offset: Int, limit: Int): JSONObject {
+        val items = folderAt(path).children(resolver)
+            .filter { validName(it.name) && validPath(join(path, it.name)) && kind.matches(it.name, it.directory) }
+        var folderCount = 0
+        var fileCount = 0
+        var totalSize = 0L
+        for (e in items) {
+            if (e.directory) folderCount++
+            else {
+                fileCount++
+                totalSize += e.size ?: 0L
+            }
+        }
+        val desc = order == "desc"
+        val baseComparator = when (sort) {
+            "modified" -> compareBy<FolderEntry> { it.modified ?: 0L }.thenBy { it.name.lowercase() }
+            "size" -> compareBy<FolderEntry> { it.size ?: -1L }.thenBy { it.name.lowercase() }
+            else -> compareBy<FolderEntry> { it.name.lowercase() }
+        }
+        val sorted = items.sortedWith(
+            compareBy<FolderEntry> { !it.directory }.then(if (desc) baseComparator.reversed() else baseComparator)
+        )
+        val clampedLimit = limit.coerceIn(1, 200)
+        val page = if (offset >= sorted.size) emptyList() else sorted.subList(offset, minOf(offset + clampedLimit, sorted.size))
         val entries = JSONArray()
-        items.take(200).forEach { entries.put(item(it, "name", it.name)) }
-        return JSONObject().put("path", path).put("entries", entries).put("truncated", items.size > 200)
+        page.forEach { entries.put(item(it, "name", it.name)) }
+        val hasMore = offset + page.size < sorted.size
+        val result = JSONObject()
+            .put("path", path)
+            .put("total", sorted.size)
+            .put("files", fileCount)
+            .put("folders", folderCount)
+            .put("total_size", totalSize)
+            .put("offset", offset)
+            .put("limit", clampedLimit)
+            .put("returned", page.size)
+            .put("has_more", hasMore)
+            .put("truncated", hasMore)
+            .put("sort", sort)
+            .put("order", order)
+            .put("entries", entries)
+        if (hasMore) result.put("next_offset", offset + page.size)
+        return result
     }
 
-    override suspend fun search(path: String, query: String, kind: FileKind): JSONObject {
+    override suspend fun search(path: String, query: String, kind: FileKind,
+                                modifiedWithinDays: Int, sort: String, offset: Int, limit: Int): JSONObject {
         val start = folderAt(path)
+        val matcher = QueryMatcher.build(query, modifiedWithinDays)
         val queue = ArrayDeque<Pair<LocalFolder, String>>()
         queue.add(start to path)
         val seen = mutableSetOf(start.uri)
-        val matches = JSONArray()
-        var budget = 5000
-        var folders = 255
+        val hits = mutableListOf<ScoredHit>()
+        var budget = 10000
+        var folders = 511
         var scanned = 0
+        var totalMatches = 0
         var truncated = false
+        val maxRetained = 2000
+
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (folder, prefix) = queue.removeFirst()
@@ -475,7 +810,9 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
                 continue
             }
             for (entry in items) {
-                if (budget-- <= 0) return found(matches, true, scanned, "files")
+                if (budget-- <= 0) {
+                    return buildSearchResponse(hits, totalMatches, sort, offset, limit, true, scanned, "files")
+                }
                 scanned++
                 if (!validName(entry.name) || !seen.add(entry.uri)) continue
                 val relative = join(prefix, entry.name)
@@ -483,22 +820,28 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
                 if (entry.directory) {
                     if (folders-- > 0) queue.add(LocalFolder(entry.uri, entry.name, folder) to relative) else truncated = true
                 }
-                if (entry.name.contains(query, ignoreCase = true) && kind.matches(entry.name, entry.directory)) {
-                    if (matches.length() == 100) return found(matches, true, scanned, "files")
-                    matches.put(item(entry, "path", relative))
+                if (!kind.matches(entry.name, entry.directory)) continue
+                val score = matcher.score(entry.name, relative, entry.modified)
+                if (score >= 0) {
+                    totalMatches++
+                    if (hits.size < maxRetained) {
+                        hits.add(ScoredHit(relative, entry.name, entry.directory, entry.size, entry.modified, score))
+                    } else {
+                        truncated = true
+                    }
                 }
             }
         }
-        return found(matches, truncated, scanned, "files")
+        return buildSearchResponse(hits, totalMatches, sort, offset, limit, truncated, scanned, "files")
     }
 
-    override fun read(path: String): JSONObject {
+    override fun read(path: String, startLine: Int, maxLines: Int): JSONObject {
         val target = locate(path).entry
         if (target.directory) throw FileError("unsupported")
         val (data, truncated) = readLimited { resolver.openInputStream(target.uri) }
-        val result = JSONObject().put("path", path).put("text", decodeText(data, truncated)).put("truncated", truncated)
-        result.put("size", target.size ?: if (truncated) JSONObject.NULL else data.size)
-        return result
+        val text = decodeText(data, truncated)
+        val size = target.size ?: if (truncated) null else data.size.toLong()
+        return formatLinesPage(path, text, size, truncated, startLine, maxLines)
     }
 
     override fun snapshot(path: String, text: Boolean): FileSnapshot {
@@ -590,6 +933,16 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
         return outcome(status, snapshot.path)
     }
 
+    override fun edit(snapshot: FileSnapshot, oldText: String, newText: String): JSONObject {
+        val updated = applyPatch(checkNotNull(snapshot.original), oldText, newText)
+        val target = runCatching { locate(snapshot.path) }.getOrNull()
+        if (target == null || target.entry.toString() != snapshot.identity) return outcome("changed", snapshot.path)
+        val uri = target.entry.uri
+        val status = overwriteThrough(resolver.openFileDescriptor(uri, "rw"), snapshot.original.toByteArray(),
+            updated.toByteArray()) { readLimited { resolver.openInputStream(uri) } }
+        return outcome(if (status == "overwritten") "edited" else status, snapshot.path)
+    }
+
     override fun delete(snapshot: FileSnapshot): JSONObject {
         val target = runCatching { locate(snapshot.path) }.getOrNull()
         if (target == null || target.entry.toString() != snapshot.identity) return outcome("changed", snapshot.path)
@@ -602,6 +955,12 @@ internal class TreeRoot(private val resolver: ContentResolver, private val base:
         val removed = Documents.deleteDocument(resolver, entry.uri)
         val gone = target.parent.children(resolver, hidden = true).none { it.uri == entry.uri || it.name == entry.name }
         return outcome(if (removed && gone) "deleted" else "unverified", snapshot.path)
+    }
+
+    override fun open(context: Context, path: String): JSONObject {
+        val entry = locate(path).entry
+        if (entry.directory) throw FileError("unsupported")
+        return launchViewer(context, entry.uri, entry.name, path)
     }
 }
 
@@ -643,26 +1002,28 @@ internal object MediaIndex {
 
     private fun escape(text: String) = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    suspend fun search(context: Context, path: String, query: String, kind: FileKind): JSONObject {
+    suspend fun search(context: Context, path: String, query: String, kind: FileKind,
+                       modifiedWithinDays: Int = 0, sort: String = "relevance",
+                       offset: Int = 0, limit: Int = 50): JSONObject {
         val types = when (kind) {
             FileKind.AUDIO -> listOf(MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO)
             FileKind.IMAGE -> listOf(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE)
             FileKind.VIDEO -> listOf(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
-            FileKind.DOCUMENT -> return found(JSONArray(), false, 0, "media_index")
+            FileKind.DOCUMENT -> return buildSearchResponse(mutableListOf(), 0, sort, offset, limit, false, 0, "media_index")
             else -> listOf(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE, MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO,
                 MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
         }
+        val matcher = QueryMatcher.build(query, modifiedWithinDays)
         val relativeColumn = Build.VERSION.SDK_INT >= 29
         @Suppress("DEPRECATION")
         val location = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
         val base = StorageAccess.root().path.trimEnd('/') + "/"
         val selection = StringBuilder(MediaStore.Files.FileColumns.MEDIA_TYPE + " IN (" + types.joinToString(",") + ")")
         val args = mutableListOf<String>()
-        if (query.isNotEmpty()) {
-            selection.append(" AND (" + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\' OR $location LIKE ? ESCAPE '\\')")
-            val like = "%" + escape(query) + "%"
-            args += like
-            args += like
+        if (modifiedWithinDays > 0) {
+            val cutoffSec = (System.currentTimeMillis() - modifiedWithinDays.toLong() * 86_400_000L) / 1000L
+            selection.append(" AND " + MediaStore.MediaColumns.DATE_MODIFIED + " >= ?")
+            args += cutoffSec.toString()
         }
         if (path.isNotEmpty()) {
             selection.append(" AND $location LIKE ? ESCAPE '\\'")
@@ -673,15 +1034,16 @@ internal object MediaIndex {
         val cursor = context.contentResolver.query(MediaStore.Files.getContentUri("external"), projection,
             selection.toString(), args.toTypedArray(), MediaStore.MediaColumns.DATE_MODIFIED + " DESC")
             ?: throw FileError("unavailable")
-        val matches = JSONArray()
+        val hits = mutableListOf<ScoredHit>()
         val folders = linkedSetOf<String>()
         val depth = if (path.isEmpty()) 0 else path.count { it == '/' } + 1
         var scanned = 0
+        var totalMatches = 0
         var truncated = false
         cursor.use {
             while (it.moveToNext()) {
                 currentCoroutineContext().ensureActive()
-                if (scanned >= 5000) { truncated = true; break }
+                if (scanned >= 15000) { truncated = true; break }
                 scanned++
                 val name = it.getString(0) ?: continue
                 val raw = it.getString(1) ?: continue
@@ -689,22 +1051,34 @@ internal object MediaIndex {
                 if (!relativeColumn && !raw.startsWith(base)) continue
                 val file = join(folder, name)
                 if (!validName(name) || !validPath(file) || blockedPath(file)) continue
+                val modified = it.getLong(3) * 1000L
                 if (kind == FileKind.FOLDER) {
-                    // 媒体库没有目录记录，从文件所在路径推出名称匹配的文件夹。
                     val segments = folder.split('/')
                     for (i in depth until segments.size) {
-                        if (segments[i].isNotEmpty() && segments[i].contains(query, ignoreCase = true)) {
-                            folders.add(segments.subList(0, i + 1).joinToString("/"))
+                        val candidate = segments.subList(0, i + 1).joinToString("/")
+                        if (segments[i].isNotEmpty() && matcher.score(segments[i], candidate, modified) >= 0) {
+                            folders.add(candidate)
                         }
                     }
-                    if (folders.size > 100) { truncated = true; break }
                     continue
                 }
-                if (matches.length() == 100) { truncated = true; break }
-                matches.put(describe("path", file, false, it.getLong(2), it.getLong(3) * 1000))
+                val score = matcher.score(name, file, modified)
+                if (score >= 0) {
+                    totalMatches++
+                    if (hits.size < 2000) {
+                        hits.add(ScoredHit(file, name, false, it.getLong(2), modified, score))
+                    } else {
+                        truncated = true
+                    }
+                }
             }
         }
-        folders.take(100).forEach { matches.put(describe("path", it, true, null, null)) }
-        return found(matches, truncated, scanned, "media_index")
+        if (kind == FileKind.FOLDER) {
+            totalMatches = folders.size
+            folders.take(2000).forEach { dir ->
+                hits.add(ScoredHit(dir, nameOf(dir), true, null, null, matcher.score(nameOf(dir), dir, null).coerceAtLeast(1)))
+            }
+        }
+        return buildSearchResponse(hits, totalMatches, sort, offset, limit, truncated, scanned, "media_index")
     }
 }

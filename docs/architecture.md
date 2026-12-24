@@ -124,7 +124,7 @@ flowchart LR
 
 - 界面按首页、侧栏、对话正文、输入栏、权限、模型配置拆分。Workspace 维护展示状态，向 Engine 提交命令。切换页面无需更换协议或迁移数据库。
 - Engine 封装 C 或 JNI。Transport 负责 HTTPS、超时、SSE 切帧与响应大小限制。凭据只留在原生层，原始错误和推理内容不进数据库。
-- Rust 的 lib.rs 负责命令分派与事务。messages.rs 决定授权要求和任务终态，conversations.rs 聚合侧栏记录、分页读取会话和选择上下文，provider.rs 负责协议、模型请求和结果校验，stream.rs 处理有序事件和预览，migrations.rs 管理数据库升级。
+- Rust 的 `crates/agent-core/src/` 按职责分为四层：`runtime/`（`bridge.rs`、`commands.rs`、`messages.rs` 负责 C/JNI 桥、JSON v1 命令分发与事务）、`harness/`（`context.rs` 上下文分层压缩与话题防串味、`prompt.rs` 前缀缓存友好提示词、`guard.rs` 步数与连续报错熔断、`session.rs` 统一 Agent 状态机、`telemetry.rs` 脱敏诊断报告、`tools/` 工具 Schema/校验/回执裁剪）、`protocol/`（`provider.rs` 与 `stream.rs` 负责 OpenAI/DeepSeek 协议与 SSE 解码）、`storage/`（`migrations.rs`、`conversations.rs`、`diagnostics.rs` 负责 SQLite 迁移、会话与诊断事件持久化）。
 - 增加模型时核对服务端点、目录过滤、请求与终帧样例。增加工具时另行定义参数校验、权限、确认内容、幂等执行与回执。纯界面入口不能赋予工具执行权。
 
 ## 分工与取舍

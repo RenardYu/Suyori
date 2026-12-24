@@ -117,6 +117,12 @@ final class Workspace: ObservableObject {
         return try await engine.execute(data).tasks
     }
 
+    func exportDiagnosticLogs(currentOnly: Bool) async throws -> String {
+        try await engine.exportLogs(thread: currentOnly ? current : nil, limit: 300)
+    }
+
+    @Published var openedFileURL: URL?
+
     func setAccess(_ option: AccessMode) {
         guard !busy, !waiting else { return }
         mode = option
@@ -256,6 +262,10 @@ final class Workspace: ObservableObject {
                 command["agent"] = true
                 command["platform"] = "ios"
                 command["provider"] = provider.rawValue
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.dateFormat = "yyyy-MM-dd"
+                command["today"] = df.string(from: Date())
                 token = Profiles.read(provider)
                 guard token != nil else {
                     error = "无法读取密钥，请重新配置 \(provider.label)"
@@ -434,39 +444,31 @@ extension Workspace {
         guard allowed else { return FileReceipt(error: .permissionDenied) }
         let ready = request
         let work = Task.detached { ready.folder.perform(ready) }
-        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        let receipt = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        if let url = receipt.previewURL {
+            openedFileURL = url
+        }
+        return receipt
     }
 
     private func outcome(_ receipt: FileReceipt, _ request: FilePrompt) -> String {
         let word = switch receipt.error {
         case nil: "已完成"
         case "permission_denied"?: "已拒绝"
-        case "exists"?, "changed"?: "已跳过"
+        case "exists"?, "changed"?, "not_found_in_file"?, "ambiguous_match"?: "已跳过"
         default: "未完成"
         }
         let counted = receipt.error == nil && (request.action == .list || request.action == .search)
-        return word + " · " + request.label + (counted ? "（\(receipt.count ?? 0) 项）" : "")
+        return word + " · " + request.label + (counted ? "（共 \(receipt.count ?? 0) 项）" : "")
     }
 
     // 与 Rust AGENT_STEPS 一致。
-    static let steps = 16
+    static let steps = 20
 
     private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String) async throws -> Data {
-        let responses = api == "responses"
-        let key = responses ? "input" : "messages"
         let invalid = URLError(.cannotParseResponse)
-        guard var request = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              var input = request[key] as? [[String: Any]] else { throw invalid }
-        var calls = Set<String>()
-        var actions = Set<String>()
-        // 把工具输出接回对话；用满步数后只允许文字回答。
-        func reply(_ items: [[String: Any]], _ call: String, _ output: String) {
-            input.append(contentsOf: items)
-            input.append(responses ? ["type": "function_call_output", "call_id": call, "output": output]
-                                   : ["role": "tool", "tool_call_id": call, "content": output])
-            request[key] = input
-            if calls.count >= Self.steps { request["tool_choice"] = "none" }
-        }
+        guard var request = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw invalid }
+        var state: [String: Any]?
         while true {
             try Task.checkCancellation()
             let stream = WorkStream(api: api)
@@ -477,36 +479,48 @@ extension Workspace {
                 }
             }
             let data = await stream.response ?? raw
-            let step = try await engine.inspect(data, api: api)
+            let step = try await engine.harnessStep(data, api: api, state: state)
             try Task.checkCancellation()
-            let final = request["tool_choice"] as? String == "none"
+            state = step["state"] as? [String: Any]
             if step["done"] as? Bool == true {
-                if step["question"] as? Bool == true {
-                    guard !final, let call = step["callId"] as? String, calls.insert(call).inserted else { throw invalid }
-                }
                 return data
             }
-            guard !final, active?.id == job.id, !busy, waiting,
-                  let call = step["callId"] as? String, calls.insert(call).inserted, calls.count <= Self.steps,
-                  let tool = step["name"] as? String, let args = step["args"] as? [String: Any] else { throw invalid }
-            // 同一工具和参数在一次发送内只执行一次；重复时不执行，回执 duplicate_call 并计入步数。
-            let signature = try JSONSerialization.data(withJSONObject: args, options: .sortedKeys)
-            if !actions.insert(tool + String(decoding: signature, as: UTF8.self)).inserted {
-                guard let items = step["items"] as? [[String: Any]] else { throw invalid }
-                reply(items, call, FileReceipt(error: .duplicateCall).output)
-                continue
-            }
-            if let action = LocalSearch(tool: tool, args: args) {
+            guard active?.id == job.id, !busy, waiting,
+                  let call = step["callId"] as? String,
+                  let tool = step["name"] as? String,
+                  let args = step["args"] as? [String: Any],
+                  let items = step["items"] as? [[String: Any]],
+                  let currentState = state else { throw invalid }
+            let duplicate = step["duplicate"] as? Bool == true
+            if !duplicate, let action = LocalSearch(tool: tool, args: args) {
                 return try await search(action, job: job)
             }
-            guard let items = step["items"] as? [[String: Any]],
-                  let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else { throw invalid }
-            let receipt = try await operate(proposal, job: job)
-            try Task.checkCancellation()
-            try await record(job.id, outcome(receipt, proposal))
-            reply(items, call, receipt.output)
-            // 被拒绝后只允许文字回答。
-            if receipt.error == "permission_denied" || receipt.error == "no_access" { request["tool_choice"] = "none" }
+            let receipt: FileReceipt
+            if duplicate {
+                receipt = FileReceipt(error: .duplicateCall)
+            } else {
+                guard let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else {
+                    throw invalid
+                }
+                receipt = try await operate(proposal, job: job)
+                try Task.checkCancellation()
+                try await record(job.id, outcome(receipt, proposal))
+                await engine.logEvent(
+                    category: "tool_exec",
+                    summary: "\(tool) -> \(receipt.error ?? "ok")",
+                    level: receipt.error == nil ? "info" : "warn",
+                    task: job.id,
+                    detail: ["count": receipt.count ?? -1]
+                )
+            }
+            let appended = try await engine.harnessAppend(
+                api: api, request: request, state: currentState, items: items,
+                callId: call, name: tool, receipt: receipt.rawObject
+            )
+            guard let nextRequest = appended["request"] as? [String: Any],
+                  let nextState = appended["state"] as? [String: Any] else { throw invalid }
+            request = nextRequest
+            state = nextState
         }
     }
 }

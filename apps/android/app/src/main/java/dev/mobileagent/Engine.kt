@@ -62,4 +62,29 @@ internal class Engine(private val path: String) {
         val result = invoke(event)
         return StreamEvent(result.getBoolean("finished"), result.optString("preview"))
     }
+
+    suspend fun logEvent(
+        category: String, summary: String, level: String = "info",
+        thread: Long? = null, task: Long? = null, detail: JSONObject = JSONObject()
+    ) {
+        val command = JSONObject()
+            .put("v", 1)
+            .put("op", "log_event")
+            .put("category", category)
+            .put("level", level)
+            .put("summary", summary)
+            .put("detail", detail)
+        if (thread != null) command.put("thread", thread)
+        if (task != null) command.put("task", task)
+        runCatching { invoke(command) }
+    }
+
+    suspend fun exportLogs(thread: Long? = null, limit: Int = 300): String {
+        val command = JSONObject().put("v", 1).put("op", "export_logs").put("limit", limit)
+        if (thread != null) command.put("thread", thread)
+        val result = invoke(command)
+        val error = result.opt("error") as? String
+        if (error != null) throw IllegalStateException(error)
+        return result.getString("report")
+    }
 }

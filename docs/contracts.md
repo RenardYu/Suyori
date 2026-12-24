@@ -8,11 +8,15 @@
 | --- | --- | --- |
 | list | 无 | 按最新一轮 ID 降序列出 30 个会话或工作任务，包含活动任务 |
 | history | thread、before | 本地读取指定会话中 ID 小于 before 的最近 30 轮，按 ID 升序返回 |
-| start | goal、model、kind、provider、grant、stream、thread、replace、agent、platform（可选） | kind 默认 work。model 为空时拒绝创建。联网必须提供 grant，进入 planning 后返回一次 request |
+| start | goal、model、kind、provider、grant、stream、thread、replace、agent、platform、today（可选） | kind 默认 work。model 为空时拒绝创建。联网必须提供 grant，进入 planning 后返回一次 request。today 为本地日期 YYYY-MM-DD |
 | photo_count | kind、goal、thread、replace、limited、days | 原生本机按天计数，写入一条只读回答，不生成联网请求 |
 | agent_frame | api、seq、frame、state（首帧省略） | 工作模式按单次推理从 1 计数，在内存返回 state 和公开 delta，终帧返回 response。无数据库操作 |
 | inspect | api、response | 校验完整模型回复。done 为真时结束本轮推理，追问同时返回 callId 用于查重。done 为假时返回调用 ID、回传项、工具名及参数，仍须宿主授权 |
-| progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 17 行（0–16）。提交后返回 recorded |
+| harness_step | api、response、state（首步省略） | Rust 驱动的 Agent 单步状态机。统一执行响应校验、callId 去重、重复动作检测、步数与熔断判定，返回 done / duplicate / tool 与更新后 state。无数据库操作 |
+| harness_append | api、request、state、items、callId、name、receipt | 将工具回执按 24 KiB 预算裁剪后追加进 request，并在步内压缩更早的大回执；触及 20 步、权限拒绝或同工具连续 3 次报错时自动置 tool_choice=none |
+| progress | id、index、text、label | 仅接受进行中的工作请求。index 从 0 递增，最多 21 行（0–20）。提交后返回 recorded |
+| log_event | category、summary、level、thread、task、detail（后四项可选） | 记录脱敏诊断事件到 SQLite `diagnostic_events`（自动过滤 Bearer/sk- 与正文并滚动保留最近 2000 条） |
+| export_logs | thread、limit（可选） | 导出脱敏诊断日志文本 report 与事件/轮次元数据，供用户排查上下文、工具调用和错误原因 |
 | search_result | id、photos、status、count、partial | 记录本机相册查找或删除的汇总，结束本轮，不再次请求模型 |
 | file_result | id、name、status | 旧版宿主核验变更后结束当前 Agent 轮次，重复回调无效。构建 14 起文件变更回执直接交回模型，不再调用 |
 | event | id、seq、frame | 只处理启用 stream 的 planning，校验顺序后更新预览或完成任务 |
@@ -37,9 +41,9 @@
 
 | 操作权限 | 自动执行 | 需要确认 |
 | --- | --- | --- |
-| 请求批准（默认） | 无 | 所有文件工具和相册查找 |
-| 帮我批准 | 工作区内 list_files、search_files，发送名称、大小和修改时间 | 手机存储内的列出和查找、读正文、新建、移动、覆盖、删除、相册查找 |
-| 完全访问权限 | 两种范围内的列出、查找、读正文、新建文本、新建文件夹、移动或重命名，相册查找 | 覆盖、删除 |
+| 请求批准（默认） | 无 | 所有文件工具、打开文件和相册查找 |
+| 帮我批准 | 工作区内 list_files、search_files，发送名称、大小和修改时间 | 手机存储内的列出和查找、读正文、新建、移动、编辑、覆盖、删除、打开文件、相册查找 |
+| 完全访问权限 | 两种范围内的列出、查找、读正文、新建文本、新建文件夹、移动或重命名，相册查找 | 编辑、覆盖、删除、打开文件 |
 
 自动执行仅限当前工作区、已开启的手机存储和系统允许访问的相册。切换对话、目录、模型或重启时恢复「请求批准」。系统授权始终由用户完成，缺少所有文件访问权限时，工具提示同时展示具体操作和「去开启」，开启后视为同意该次调用，覆盖和删除仍单独确认。Android 的电量、存储空间、打开设置和向模型返回相册统计仍需单独批准。点击发送即同意把本条文字和主动添加的附件发送给所选模型。
 
@@ -50,10 +54,10 @@
 模型像在代码仓库里一样处理手机文件：自己查找、列目录、读正文，再按用户要求新建、移动、覆盖或删除。直接说「我 QQ 音乐下载的歌在哪」，模型会在手机存储中按名称和类型查找，再用相对路径回答，不再要求用户先选文件夹。
 
 - 工具参数都带 scope 和 path。workspace 为当前对话工作区，device 为 Android 手机存储。iOS 的工具定义只含 workspace，收到 device 时返回 unsupported。path 是相对于范围根目录、用 / 分隔的路径，空串表示根目录，最多 32 段、1024 字节。每段须是可见名称，不允许绝对路径、..、隐藏项、控制字符和双向覆盖字符。Rust 和宿主各校验一次，宿主逐段拒绝符号链接。根目录在每次调用开始时于主线程固定。
-- 列出、查找、读取和变更的回执都交回模型，进入下一次推理。一次发送最多 16 次工具调用，第 16 次后或收到 permission_denied、no_access 时要求模型用文字结束。完全相同的调用不重复执行，返回 duplicate_call。每次调用记一行 activity，查找行只显示数量。
-- 查找按名称片段不区分大小写匹配文件和文件夹，广度优先。手机存储最多检查 20000 项、进入 2000 个文件夹，工作区和所选目录为 5000 项、256 个文件夹，最多返回 100 条。type 的 audio、image、video、document 按扩展名判断，audio 含 mflac、qmc、kgm、ncm 等音乐应用格式。媒体库退回时同时匹配文件名和所在路径，source 为 media_index。
-- 覆盖和删除先在本机取快照（身份、大小、修改时间，覆盖含原文），确认后执行前再次比对，不一致返回 changed。删除只接受一个文件或空文件夹，含隐藏项的文件夹视为非空。移动不替换已有项目，所选目录内只请求提供方直接移动或重命名。手机存储中的变更完成后通知媒体库重新扫描。
-- 路径、大小、修改时间和正文只在本次内存中的工具回合使用，不写入 SQLite。最终回答可能引用路径并进入后续上下文。
+- 列出、查找、读取和变更的回执都交回模型，进入下一次推理。一次发送最多 20 次工具调用（Rust `harness::AGENT_STEPS`），由 `harness_step` 与 `harness_append` 统一执行步数、重复检测、24 KiB 回执裁剪、步内旧回执压缩和同工具连续 3 次报错熔断；第 20 次后或收到 permission_denied、no_access 时要求模型用文字结束。完全相同的调用不重复执行，返回 duplicate_call。每次调用记一行 activity，列表和查找行显示精确总数。
+- 查找支持空格分隔的多关键词在文件名和相对路径上同时匹配（并内置音乐/微信/下载/截图/相册/文档等中英文目录别名召回），支持按类型、`modified_within_days`（最近 N 天）、排序（`relevance`/`modified`/`size`/`name`）与分页（`offset`/`limit`）。手机存储最多检查 50000 项、进入 4000 个文件夹，工作区和所选目录为 10000 项、512 个文件夹，在扫描预算内返回精确 `total_matches` 并按相关性/时间排序后分页。`type=audio` 含 mflac/mflac0/mgg/mgg0..2/qmc*/kgm/kgma/kwm/ncm/uc 等音乐应用格式。媒体库退回时 `source` 为 `media_index`。
+- 局部编辑（`edit_text_file`）、覆盖和删除先在本机取快照（身份、大小、修改时间，编辑/覆盖含原文），确认后执行前再次比对，不一致返回 `changed`。`edit_text_file` 要求 `old_text` 在原文中唯一匹配，找不到返回 `not_found_in_file`，多处命中返回 `ambiguous_match`。删除只接受一个文件或空文件夹，含隐藏项的文件夹视为非空。移动不替换已有项目。`open_file` 经用户确认后调用系统应用打开/播放或 QuickLook 预览，不把文件内容发给模型。手机存储中的变更完成后通知媒体库重新扫描。
+- 路径、大小、修改时间和正文只在本次内存中的工具回合使用，不写入 SQLite 或诊断日志。最终回答可能引用路径并进入后续上下文，客户端以原生 Markdown（含横向可滚表格、代码块和行内代码）渲染展示。
 
 ### 相册查找与删除
 
@@ -67,25 +71,27 @@
 
 构建 8 区分任务 id 和会话 thread。聊天首轮不带 thread，Rust 以首轮 id 作为会话标识。追问带 thread，新增的任务 id 只标识本轮，流式帧、完成和取消仍按本轮 id 处理。侧栏读取每组最新任务，以第一轮的 goal 作为 title，搜索标题及最新一轮的输入和回复。打开时用最新任务 id 作为 before 读取更早记录，继续向前翻页时传已加载的最小 id。构建 9 的工作轮次也传同类型首轮 thread。旧任务保持各自独立，不能按标题合并。新一轮可用 replace 指定同会话当前待审 ID。事务成功后旧稿转为 cancelled，只读预览仍可回看。直接取消仍清除预览。
 
-Rust 在同一事务内检查会话存在、服务商匹配、授权及活动任务限制。从本会话的联网 saved 问答及本次替换的联网 review 中共取最近 12 轮，从新往旧累计 UTF-8 正文至 128 KiB，超限整轮舍弃并停止。按时间顺序交替发送 user、assistant，最后追加当前 user。历史只读本机 SQLite，不接收界面拼接的角色或消息。使用 [OpenAI 多轮输入](https://developers.openai.com/api/docs/guides/conversation-state) 的 input 或 messages，以及 [DeepSeek messages](https://api-docs.deepseek.com/guides/multi_round_chat/)。不同会话互相隔离。离线清单、本机直接计数的输入和结果不自动回传。失败、取消和流式预览不进上下文。
+Rust 在同一事务内检查会话存在、服务商匹配、授权及活动任务限制。从本会话的联网 saved 问答及本次替换的联网 review 中共取最近 12 轮。非 Agent 模式保持 128 KiB 原始整轮预算；Agent 模式由 Harness `context::assemble` 动态装配（96 KiB 分层预算）：最近 2 轮高保真保留、更早轮次自动折叠冗长表格与明细；当检测到无延续指代词的跨领域话题切换（如从音乐切换到图片/电量/文档）时，自动将旧话题压为极简摘要并在系统尾段注入当前焦点提醒，阻断旧话题劫持。历史只读本机 SQLite，不接收界面拼接的角色或消息。不同会话互相隔离。离线清单、本机直接计数的输入和结果不自动回传。失败、取消和流式预览不进上下文。
 
 V4 记录没有 provider，首次追问要求模型 ID 一致，之后绑定该次选中的服务商。服务商相同的情况下可以切换模型。清空历史会删除已结束轮次，仍在进行的追问成为独立首轮。
 
 ### 工具与追问
 
-start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios。核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多 17 次推理、16 次串行工具调用（Rust `provider::AGENT_STEPS`，两端同值）。只有终帧通过 inspect 后，宿主才可展示授权提示。Agent 不声明或接受 save_checklist。
+start 使用 agent=true、grant=once、非空 model。platform 省略时为 android，iOS 传 ios，today 可选传本地 YYYY-MM-DD。核心在供应商请求中自动设置 stream=true，原生端通过 agent_frame 处理每次推理各自的 SSE 序列，兼容完整 JSON 回包。一次发送最多 21 次推理、20 次串行工具调用（Rust `harness::AGENT_STEPS`，两端同值）。只有终帧通过 `harness_step` / `inspect` 后，宿主才可展示授权提示。Agent 不声明或接受 save_checklist。
 
 | 工具 | 参数与回执 |
 | --- | --- |
 | ask_user | question 最多 240 字，options 为 2 至 4 个互异的单行选项，每项最多 80 字。以 saved 结束当前轮，不占活动任务。原生菜单追加「自己输入」。下一次提问携带问题和选项，关闭菜单不发请求 |
-| search_files | scope、path（可空）、query（名称片段，可空，不能含路径）、type（any、folder、audio、image、video、document）。回执 `{"matches":[{"path","directory","size","modified"}],"truncated","scanned","source"}`，source 为 files 或 media_index |
-| list_files | scope、path（可空）。回执最多 200 个可见直接子项 `{"path","entries":[{"name","directory","size","modified"}],"truncated"}`，文件夹在前 |
-| read_text_file | scope、path。回执 `{"path","text","size","truncated"}`，最多开头 64 KiB，截断时去掉末尾不完整的字符。二进制或无效 UTF-8 返回 not_text |
+| search_files | scope、path（可空）、query（空格多词，可空，不能含路径）、type（any/folder/audio/image/video/document）、modified_within_days（0–3650，默认 0）、sort（relevance/modified/size/name）、offset（默认 0）、limit（1–100，默认 50）。回执含 `total_matches`、`offset`、`limit`、`returned`、`has_more`、`next_offset`、`truncated`、`scanned`、`source`、`matches` |
+| list_files | scope、path（可空）、type（默认 any）、sort（name/modified/size）、order（asc/desc）、offset（默认 0）、limit（1–200，默认 100）。回执含精确统计 `total`、`files`、`folders`、`total_size` 与分页 `offset`、`limit`、`returned`、`has_more`、`next_offset`、`entries`，文件夹在前 |
+| read_text_file | scope、path、start_line（>=1，默认 1）、max_lines（1–500，默认 200）。回执 `{"path","text","start_line","end_line","total_lines","has_more","size","truncated"}`，单次最多读开头 64 KiB，截断时去掉末尾不完整的字符。二进制或无效 UTF-8 返回 not_text |
 | create_text_file | scope、path、content（不超过 64 KiB，不含 NUL）。任意扩展名，上一级须已存在，不覆盖，写入后回读比对 |
+| edit_text_file | scope、path、old_text（1–32 KiB）、new_text（0–32 KiB，不同于 old_text）。局部唯一替换，确认时展示替换前后内容，核对快照后覆盖并回读，成功返回 `edited` |
 | overwrite_text_file | scope、path、content。原文和新内容均为 64 KiB 以内的 UTF-8，确认时展示原文与新文，核对快照后覆盖并回读 |
 | make_folder | scope、path。新建一个文件夹，上一级须已存在 |
 | move_file | scope、path、to。to 为同一范围内含新名称的完整路径，可移动或重命名文件和文件夹。不能原地移动或移进自身，不替换已有项目 |
 | delete_file | scope、path。删除一个文件或空文件夹，始终确认，不递归 |
+| open_file | scope、path。经用户确认后用系统应用打开/播放（Android 经 FileProvider 授权只读 URI）或 QuickLook 预览（iOS），不发送文件内容给模型。无兼容应用返回 `no_app`（加密音乐附提示） |
 | search_photos | days 为 1 至 31 的整数，offset 为结束日期距今天的天数（0 至 3650）。今天传 1 和 0，昨天传 1 和 1。结果只在本机供勾选，以 search_result 结束本轮 |
 | count_images | days 为 1 至 31 的整数。按本地自然日含今天，返回每日数量、入库时间口径和是否部分授权 |
 | device_status | metric 只接受 battery 或 storage，返回电量百分比或内部可用字节 |
@@ -145,7 +151,7 @@ kind 取 chat 或 work，与传输协议 api 独立。未启用 agent 的 chat �
 
 ## 持久化与故障恢复
 
-构建 11 的 SQLite V7 新增 options，V8 新增 activity。两列对旧数据默认为空。工作流的中间文本分片仅在内存保留，工具进度和终态按事务持久化。活动任务中断不会自动重新操作。文件提供方与 SQLite 不共享事务，异常中断后应先检查所选目录。
+构建 11 的 SQLite V7 新增 options，V8 新增 activity，V9 新增脱敏诊断事件表 `diagnostic_events`（滚动保留最近 2000 条，随清空历史一并清理）。两列对旧数据默认为空。工作流的中间文本分片仅在内存保留，工具进度和终态按事务持久化。活动任务中断不会自动重新操作。文件提供方与 SQLite 不共享事务，异常中断后应先检查所选目录。
 
 Android 由 `Workspace` 使用 `noBackupFilesDir/agent.sqlite`，iOS 由 `Engine` 使用 `Application Support/agent.sqlite` 并标记排除备份。两端首次打开工作区都会调用 list，由共享核心打开或创建私有文件。每个应用沙箱一个库，同一安装中的多个模型共用任务历史。当前没有应用内多用户隔离。卸载或清除应用数据可能丢失本地记录。
 
@@ -159,7 +165,7 @@ Android 由 `Workspace` 使用 `noBackupFilesDir/agent.sqlite`，iOS 由 `Engine
 | V2 及以后 | 核对历史记录中的版本、文件名和摘要，只执行后续脚本。同版本不会重放 |
 | 版本过高或历史异常 | 拒绝业务写入并提示。保留原库，使用支持该库的版本或发布修复版，不手工降低版本号 |
 
-[迁移执行器](../crates/agent-core/src/migrations.rs) 在取得 SQLite 写事务后读取版本。所有待执行脚本、历史记录、版本号和该次业务操作共用一个事务。失败时整体回滚，下次打开重新检查。历史校验识别脚本变化，不能替代数据库加密、文件备份或完整性检查。
+[迁移执行器](../crates/agent-core/src/storage/migrations.rs) 在取得 SQLite 写事务后读取版本。所有待执行脚本、历史记录、版本号和该次业务操作共用一个事务。失败时整体回滚，下次打开重新检查。历史校验识别脚本变化，不能替代数据库加密、文件备份或完整性检查。
 
 每个任务是一行。部分唯一索引限制一个活动任务，更新使用 ID 和原状态作为条件，阻止重复审批、越序和迟到响应。事务提交后才向界面返回结果。
 

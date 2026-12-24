@@ -88,7 +88,7 @@ private struct Turn: View {
                 Text(job.status == "planning" && !live ? "已中断" : (live && (store.prompt != nil || store.searchPrompt != nil) ? "等你选择" : job.label))
             }.font(.footnote).foregroundStyle(.secondary)
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                if !line.text.isEmpty { Text(line.text).lineSpacing(6).textSelection(.enabled) }
+                if !line.text.isEmpty { MarkdownView(content: line.text) }
                 Label(line.label, systemImage: "terminal").font(.subheadline).foregroundStyle(.secondary)
             }
             if !text.isEmpty { reply }
@@ -110,7 +110,7 @@ private struct Turn: View {
                 }
             }
         } else {
-            Text(text).lineSpacing(6).textSelection(.enabled)
+            MarkdownView(content: text)
         }
     }
 
@@ -153,5 +153,232 @@ private struct CopyIcon: View {
                 if copied { Text("已复制").font(.caption) }
             }.font(.subheadline).foregroundStyle(.secondary)
         }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+}
+
+private enum MarkdownBlock: Identifiable {
+    case heading(Int, String)
+    case paragraph(String)
+    case code(String, String)
+    case table([String], [[String]])
+    case list([(String, String)])
+    case quote(String)
+    case divider
+
+    var id: String {
+        switch self {
+        case .heading(let l, let t): "h\(l):\(t)"
+        case .paragraph(let t): "p:\(t)"
+        case .code(let l, let c): "c:\(l):\(c)"
+        case .table(let h, let r): "t:\(h.joined()):\(r.count)"
+        case .list(let items): "l:\(items.map(\.1).joined())"
+        case .quote(let q): "q:\(q)"
+        case .divider: "div"
+        }
+    }
+}
+
+struct MarkdownView: View {
+    let content: String
+
+    private static func isTableSeparator(_ line: String) -> Bool {
+        let stripped = line.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "|"))
+        guard stripped.contains("-") else { return false }
+        let parts = stripped.split(separator: "|", omittingEmptySubsequences: false)
+        return !parts.isEmpty && parts.allSatisfy { cell in
+            let t = cell.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && t.contains("-") && t.allSatisfy { $0 == "-" || $0 == ":" }
+        }
+    }
+
+    private static func splitRow(_ line: String) -> [String] {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("|") { t.removeFirst() }
+        if t.hasSuffix("|") { t.removeLast() }
+        return t.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func listItem(_ trimmed: String) -> (String, String)? {
+        if trimmed.hasPrefix("- [ ] ") { return ("○", String(trimmed.dropFirst(6))) }
+        if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") { return ("✓", String(trimmed.dropFirst(6))) }
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+            return ("•", String(trimmed.dropFirst(2)))
+        }
+        if let dot = trimmed.firstIndex(of: "."), dot > trimmed.startIndex,
+           trimmed[..<dot].allSatisfy(\.isNumber) {
+            let after = trimmed.index(after: dot)
+            if after < trimmed.endIndex, trimmed[after] == " " {
+                return (String(trimmed[...dot]), String(trimmed[trimmed.index(after: after)...]))
+            }
+        }
+        return nil
+    }
+
+    private static func heading(_ trimmed: String) -> (Int, String)? {
+        var level = 0
+        for ch in trimmed {
+            if ch == "#" { level += 1 } else { break }
+        }
+        guard (1...4).contains(level) else { return nil }
+        let rest = trimmed.dropFirst(level)
+        guard rest.first == " " else { return nil }
+        return (level, String(rest.dropFirst()))
+    }
+
+    private static func parse(_ source: String) -> [MarkdownBlock] {
+        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks = [MarkdownBlock]()
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { i += 1; continue }
+            if trimmed.hasPrefix("```") {
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                i += 1
+                var buf = [String]()
+                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    buf.append(lines[i]); i += 1
+                }
+                if i < lines.count { i += 1 }
+                blocks.append(.code(lang, buf.joined(separator: "\n")))
+                continue
+            }
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                blocks.append(.divider); i += 1; continue
+            }
+            if let (lvl, text) = heading(trimmed) {
+                blocks.append(.heading(lvl, text)); i += 1; continue
+            }
+            if trimmed.contains("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
+                let headers = splitRow(trimmed)
+                i += 2
+                var rows = [[String]]()
+                while i < lines.count {
+                    let r = lines[i].trimmingCharacters(in: .whitespaces)
+                    if r.isEmpty || !r.contains("|") { break }
+                    let cells = splitRow(r)
+                    rows.append((0..<headers.count).map { $0 < cells.count ? cells[$0] : "" })
+                    i += 1
+                }
+                blocks.append(.table(headers, rows))
+                continue
+            }
+            if trimmed.hasPrefix(">") {
+                var q = [String]()
+                while i < lines.count && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(">") {
+                    q.append(String(lines[i].trimmingCharacters(in: .whitespaces).dropFirst()).trimmingCharacters(in: .whitespaces))
+                    i += 1
+                }
+                blocks.append(.quote(q.joined(separator: "\n")))
+                continue
+            }
+            if listItem(trimmed) != nil {
+                var items = [(String, String)]()
+                while i < lines.count, let item = listItem(lines[i].trimmingCharacters(in: .whitespaces)) {
+                    items.append(item); i += 1
+                }
+                blocks.append(.list(items))
+                continue
+            }
+            var para = [String]()
+            while i < lines.count {
+                let l = lines[i].trimmingCharacters(in: .whitespaces)
+                if l.isEmpty || l.hasPrefix("```") || l.hasPrefix(">") || heading(l) != nil ||
+                    listItem(l) != nil || l == "---" || l == "***" || l == "___" ||
+                    (l.contains("|") && i + 1 < lines.count && isTableSeparator(lines[i + 1])) {
+                    break
+                }
+                para.append(lines[i]); i += 1
+            }
+            if !para.isEmpty { blocks.append(.paragraph(para.joined(separator: "\n"))) } else { i += 1 }
+        }
+        return blocks
+    }
+
+    private func inline(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    var body: some View {
+        let blocks = Self.parse(content)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let text):
+                    inline(text)
+                        .font(level == 1 ? .title3.bold() : (level == 2 ? .headline : .subheadline.bold()))
+                        .textSelection(.enabled)
+                        .padding(.top, 4)
+                case .paragraph(let text):
+                    inline(text).lineSpacing(6).textSelection(.enabled)
+                case .list(let items):
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(item.0).foregroundStyle(.secondary).frame(minWidth: 18, alignment: .leading)
+                                inline(item.1).lineSpacing(5).textSelection(.enabled)
+                            }
+                        }
+                    }
+                case .quote(let text):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 2).fill(mist).frame(width: 3)
+                        inline(text).foregroundStyle(.secondary).lineSpacing(5).textSelection(.enabled)
+                    }
+                case .divider:
+                    Divider()
+                case .code(let lang, let code):
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text(lang.isEmpty ? "text" : lang).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("复制") { UIPasteboard.general.string = code }
+                                .font(.caption).foregroundStyle(accent)
+                        }.padding(.horizontal, 12).padding(.vertical, 6)
+                        Divider()
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(code).font(.footnote.monospaced()).textSelection(.enabled).padding(12)
+                        }
+                    }.background(mist.opacity(0.65), in: .rect(cornerRadius: 12))
+                case .table(let headers, let rows):
+                    let widths: [CGFloat] = headers.indices.map { col in
+                        let maxLen = max(headers[col].count, rows.map { $0[col].count }.max() ?? 0)
+                        if maxLen <= 3 { return 48 }
+                        if maxLen <= 8 { return 90 }
+                        if maxLen <= 16 { return 140 }
+                        if maxLen <= 28 { return 200 }
+                        return 250
+                    }
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 0) {
+                                ForEach(headers.indices, id: \.self) { col in
+                                    inline(headers[col]).font(.footnote.bold())
+                                        .frame(width: widths[col], alignment: .leading)
+                                        .padding(.horizontal, 10).padding(.vertical, 8)
+                                }
+                            }.background(mist.opacity(0.75))
+                            ForEach(rows.indices, id: \.self) { r in
+                                Divider()
+                                HStack(spacing: 0) {
+                                    ForEach(headers.indices, id: \.self) { col in
+                                        inline(rows[r][col]).font(.footnote).textSelection(.enabled)
+                                            .frame(width: widths[col], alignment: .leading)
+                                            .padding(.horizontal, 10).padding(.vertical, 8)
+                                    }
+                                }
+                            }
+                        }
+                    }.overlay(RoundedRectangle(cornerRadius: 12).stroke(mist, lineWidth: 1))
+                        .clipShape(.rect(cornerRadius: 12))
+                }
+            }
+        }
     }
 }

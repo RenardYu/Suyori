@@ -49,6 +49,10 @@ internal fun Glyph(name: String, tint: Color = ink) {
                     line(3,6,12,2); line(12,2,21,6); line(21,6,20,16); line(20,16,12,22)
                     line(12,22,4,16); line(4,16,3,6); line(8,12,11,15); line(11,15,16,9)
                 }
+                "诊断日志" -> {
+                    drawRoundRect(tint, Offset(5f,3f), Size(14f,18f), CornerRadius(2.5f), style = Stroke(1.8f))
+                    line(8,9,16,9); line(8,13,16,13); line(8,17,13,17)
+                }
                 "当前任务" -> { line(4,7,20,7); line(4,12,20,12); line(4,17,14,17) }
                 "新建" -> {
                     line(12,4,6,4); line(4,6,4,18); line(6,20,18,20); line(20,18,20,12)
@@ -97,11 +101,15 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                 placeholder = { Text("搜索最近 30 条") }, shape = CircleShape, singleLine = true)
             LazyColumn(Modifier.weight(1f).padding(top = 16.dp)) {
                 if (!search) {
-                    items(listOf("模型配置" to Panel.MODELS, "操作权限" to Panel.ACCESS)) { (label, panel) ->
+                    items(listOf("模型配置" to Panel.MODELS, "操作权限" to Panel.ACCESS, "诊断日志" to Panel.LOGS)) { (label, panel) ->
                         Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(label)
                             Text(label, Modifier.padding(start = 14.dp).weight(1f), fontSize = 17.sp, color = ink)
-                            Text(if (panel == Panel.MODELS) store.effective?.label ?: "选择模型" else store.mode.label, color = quiet, fontSize = 13.sp)
+                            Text(when (panel) {
+                                Panel.MODELS -> store.effective?.label ?: "选择模型"
+                                Panel.ACCESS -> store.mode.label
+                                else -> "导出"
+                            }, color = quiet, fontSize = 13.sp)
                         }
                     }
                     item { HorizontalDivider(Modifier.padding(vertical = 18.dp), color = mist) }

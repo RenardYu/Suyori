@@ -38,7 +38,7 @@ fn validate_history(tx: &Transaction<'_>, applied: &[Migration]) -> rusqlite::Re
 }
 
 // 调用方已取得写事务，版本读取、全部增量和历史登记一起提交或回滚。
-pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), &'static str> {
+pub fn migrate(tx: &Transaction<'_>) -> Result<(), &'static str> {
     upgrade(tx, SCRIPTS)
 }
 
@@ -201,16 +201,18 @@ mod tests {
           VALUES ('chat','你好','example','saved','第一条'),('chat','你好','example','saved','第二条')").unwrap();
         run(&mut db, SCRIPTS).unwrap();
         let tx = db.transaction().unwrap();
-        let recent = crate::conversations::recent(&tx).unwrap();
+        let recent = crate::storage::conversations::recent(&tx).unwrap();
         assert_eq!(recent.len(), 2);
         assert_ne!(recent[0]["thread"], recent[1]["thread"]);
-        let history = crate::conversations::context(&tx, 1, "openai", "example")
+        let history = crate::storage::conversations::raw_turns(&tx, 1, "openai", "example")
             .unwrap()
             .unwrap();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[1]["content"], "第一条");
-        assert!(crate::conversations::context(&tx, 1, "openai", "other")
-            .unwrap()
-            .is_none());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].reply, "第一条");
+        assert!(
+            crate::storage::conversations::raw_turns(&tx, 1, "openai", "other")
+                .unwrap()
+                .is_none()
+        );
     }
 }

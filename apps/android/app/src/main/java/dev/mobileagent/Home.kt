@@ -36,7 +36,7 @@ internal val ink = Color(0xFF181A1E)
 internal val mist = Color(0xFFEFEFF1)
 internal val quiet = Color(0xFF686A71)
 internal val amber = Color(0xFFA34518)
-internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES }
+internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES, LOGS }
 
 @Composable
 internal fun Home(store: Workspace = viewModel()) {
@@ -84,6 +84,7 @@ internal fun Home(store: Workspace = viewModel()) {
         Panel.FILES -> FilePanel(store) { panel = null }
         Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
+        Panel.LOGS -> DiagnosticsSheet(store) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
             text = { Text("所有已结束的对话记录都会从本机删除，包括最近 30 条以外的记录。") },
             confirmButton = { TextButton({ panel = null; store.clearHistory() }) { Text("清空历史", color = Color.Red) } },
@@ -175,7 +176,7 @@ private fun Turn(store: Workspace, job: Record) {
         }
         val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
         steps.forEach { step ->
-            if (step.text.isNotEmpty()) SelectionContainer { Text(step.text, lineHeight = 26.sp) }
+            if (step.text.isNotEmpty()) SelectionContainer { MarkdownText(step.text) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("›_", color = quiet, fontSize = 12.sp, modifier = Modifier.border(1.dp, mist, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp))
                 Text(step.label, Modifier.padding(start = 9.dp), color = quiet, fontSize = 14.sp)
@@ -187,7 +188,7 @@ private fun Turn(store: Workspace, job: Record) {
                 body.lineSequence().drop(1).filter { it.isNotBlank() }.forEach {
                     Row { Text("○   ", color = quiet); Text(it.removePrefix("- [ ] "), lineHeight = 25.sp) }
                 }
-            } else Text(body, lineHeight = 26.sp)
+            } else MarkdownText(body)
         }
         if (job.status == "failed") Text(job.failure.ifBlank { "未能完成这次请求。" }, color = amber)
         if (!live && !playing && !job.active) Row(verticalAlignment = Alignment.CenterVertically,

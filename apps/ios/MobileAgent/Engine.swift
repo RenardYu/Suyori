@@ -92,6 +92,55 @@ extension Engine {
               step["error"] == nil else { throw URLError(.cannotParseResponse) }
         return step
     }
+
+    func harnessStep(_ response: Data, api: String, state: [String: Any]?) throws -> [String: Any] {
+        var command: [String: Any] = ["v": 1, "op": "harness_step", "api": api,
+            "response": try JSONSerialization.jsonObject(with: response)]
+        if let state { command["state"] = state }
+        let data = try JSONSerialization.data(withJSONObject: command)
+        guard let result = ma_call("", String(decoding: data, as: UTF8.self)) else { throw URLError(.cannotParseResponse) }
+        defer { ma_free(result) }
+        guard let step = try JSONSerialization.jsonObject(with: Data(String(cString: result).utf8)) as? [String: Any],
+              step["error"] == nil else { throw URLError(.cannotParseResponse) }
+        return step
+    }
+
+    func harnessAppend(
+        api: String, request: [String: Any], state: [String: Any], items: [[String: Any]],
+        callId: String, name: String, receipt: [String: Any]
+    ) throws -> [String: Any] {
+        let command: [String: Any] = [
+            "v": 1, "op": "harness_append", "api": api, "request": request,
+            "state": state, "items": items, "callId": callId, "name": name, "receipt": receipt
+        ]
+        let data = try JSONSerialization.data(withJSONObject: command)
+        guard let result = ma_call("", String(decoding: data, as: UTF8.self)) else { throw URLError(.cannotParseResponse) }
+        defer { ma_free(result) }
+        guard let out = try JSONSerialization.jsonObject(with: Data(String(cString: result).utf8)) as? [String: Any],
+              out["error"] == nil else { throw URLError(.cannotParseResponse) }
+        return out
+    }
+
+    func logEvent(category: String, summary: String, level: String = "info",
+                  thread: Int? = nil, task: Int? = nil, detail: [String: Any] = [:]) {
+        var command: [String: Any] = [
+            "v": 1, "op": "log_event", "category": category,
+            "level": level, "summary": summary, "detail": detail
+        ]
+        if let thread { command["thread"] = thread }
+        if let task { command["task"] = task }
+        if let data = try? JSONSerialization.data(withJSONObject: command) {
+            _ = try? invoke(data)
+        }
+    }
+
+    func exportLogs(thread: Int? = nil, limit: Int = 300) throws -> String {
+        var command: [String: Any] = ["v": 1, "op": "export_logs", "limit": limit]
+        if let thread { command["thread"] = thread }
+        let (_, json) = try invoke(JSONSerialization.data(withJSONObject: command))
+        guard let report = json?["report"] as? String else { throw URLError(.cannotParseResponse) }
+        return report
+    }
 }
 
 // 工具推理的分片在内存中拼接。每次请求重置序号，只把公开正文给界面。

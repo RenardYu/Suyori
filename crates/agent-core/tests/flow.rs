@@ -666,19 +666,22 @@ fn file_paths_are_relative_scoped_and_validated() {
     ] {
         assert!(inspect("list_files", args)["error"].is_string());
     }
-    // 非严格模型（如 DeepSeek）省略 path 或传 "." 时自动归一化为根目录。
+    // 非严格模型（如 DeepSeek）省略可选字段或传 "." 时自动归一化为默认值。
+    let default_list = json!({
+        "scope":"workspace","path":"","type":"any","sort":"name","order":"asc","offset":0,"limit":100
+    });
     for args in [
         json!({"scope":"workspace"}),
         json!({"scope":"workspace","path":"."}),
         json!({"scope":"workspace","path":"./"}),
     ] {
-        assert_eq!(
-            inspect("list_files", args)["args"],
-            json!({"scope":"workspace","path":""})
-        );
+        assert_eq!(inspect("list_files", args)["args"], default_list);
     }
     let root = json!({"scope":"device","path":""});
-    assert_eq!(inspect("list_files", root.clone())["args"], root);
+    assert_eq!(
+        inspect("list_files", root.clone())["args"],
+        json!({"scope":"device","path":"","type":"any","sort":"name","order":"asc","offset":0,"limit":100})
+    );
     assert!(inspect("read_text_file", root)["error"].is_string());
     assert!(inspect(
         "read_text_file",
@@ -784,12 +787,12 @@ fn file_changes_take_one_target_and_platform_scopes() {
 fn agent_activity_allows_one_line_per_step() {
     let db = Workspace::new();
     db.run(json!({"op":"start","agent":true,"model":"example","goal":"整理音乐","grant":"once"}));
-    for index in 0..=16 {
+    for index in 0..=20 {
         let line =
             json!({"op":"progress","id":1,"index":index,"text":"","label":"已完成 · 查找文件"});
         assert_eq!(db.run(line)["recorded"], true, "{index}");
     }
-    let extra = json!({"op":"progress","id":1,"index":17,"text":"","label":"已完成 · 查找文件"});
+    let extra = json!({"op":"progress","id":1,"index":21,"text":"","label":"已完成 · 查找文件"});
     assert!(db.run(extra)["error"].is_string());
 }
 
@@ -880,9 +883,15 @@ fn local_search_accepts_filters_but_never_targets_or_approval() {
             {"type":"function_call","name":name,"call_id":"find","arguments":args.to_string()}]}}),
         )
     };
-    for filter in ["", ".pdf", "笔记"] {
+    for filter in ["", ".pdf", "笔记", "周杰伦 flac"] {
         let args = json!({"scope":"device","path":"","query":filter,"type":"audio"});
-        assert_eq!(inspect("search_files", args.clone())["args"], args);
+        assert_eq!(
+            inspect("search_files", args)["args"],
+            json!({
+                "scope":"device","path":"","query":filter,"type":"audio",
+                "modified_within_days":0,"sort":"relevance","offset":0,"limit":50
+            })
+        );
     }
     for filter in ["../file", "a/b", "file:uri", "a\n", ".."] {
         let args = json!({"scope":"workspace","path":"","query":filter,"type":"any"});
@@ -895,14 +904,20 @@ fn local_search_accepts_filters_but_never_targets_or_approval() {
     ] {
         assert!(inspect("search_files", args)["error"].is_string());
     }
-    // 非严格模型省略 path、query 或 type 时补齐默认值。
+    // 非严格模型省略 path、query、type 或分页排序字段时补齐默认值。
     assert_eq!(
         inspect("search_files", json!({"scope":"device","query":"qq"}))["args"],
-        json!({"scope":"device","path":"","query":"qq","type":"any"})
+        json!({
+            "scope":"device","path":"","query":"qq","type":"any",
+            "modified_within_days":0,"sort":"relevance","offset":0,"limit":50
+        })
     );
     assert_eq!(
         inspect("search_files", json!({"scope":"device","path":"."}))["args"],
-        json!({"scope":"device","path":"","query":"","type":"any"})
+        json!({
+            "scope":"device","path":"","query":"","type":"any",
+            "modified_within_days":0,"sort":"relevance","offset":0,"limit":50
+        })
     );
     for (name, valid, invalid) in [
         ("count_images", json!({"days":31}), json!({"days":32})),
@@ -981,7 +996,10 @@ fn deepseek_parallel_and_sparse_stream_keeps_first_tool_call() {
     assert_eq!(step["name"], "search_files");
     assert_eq!(
         step["args"],
-        json!({"scope":"device","path":"","query":"qqmusic","type":"any"})
+        json!({
+            "scope":"device","path":"","query":"qqmusic","type":"any",
+            "modified_within_days":0,"sort":"relevance","offset":0,"limit":50
+        })
     );
     // 非流式多条 tool_calls 同样只保留第一条。
     let batch = db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
@@ -990,4 +1008,154 @@ fn deepseek_parallel_and_sparse_stream_keeps_first_tool_call() {
     ]}}]}}));
     assert_eq!(batch["callId"], "a");
     assert_eq!(batch["items"][0]["tool_calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn topic_shift_compacts_old_music_context_for_new_photo_question() {
+    let db = Workspace::new();
+    let long_music_reply = format!(
+        "我挑一首经典的给你 —— **Adele - Someone Like You**。\n\n| # | 文件名 | 大小 |\n|---|----|----|\n{}\n\n如果你想换一首、或者想看某个歌手的歌，告诉我就行。",
+        (1..=25)
+            .map(|i| format!("| {i} | Song {i} [mqms2].mgg2.flac | 5.7 MB |"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    db.run(json!({"op":"start","agent":true,"model":"deepseek-flash","provider":"deepseek","goal":"我QQ音乐下载了多少首歌","grant":"once","today":"2026-12-24"}));
+    db.run(json!({"op":"complete","id":1,"response":{"choices":[{"finish_reason":"stop","message":{"content":long_music_reply}}]}}));
+
+    // 同会话内切换话题问“今天有什么图片”
+    let photo_turn = db.run(json!({
+        "op":"start","agent":true,"thread":1,"model":"deepseek-flash","provider":"deepseek",
+        "goal":"今天有什么图片","grant":"once","today":"2026-12-24"
+    }));
+    let messages = photo_turn["request"]["messages"].as_array().unwrap();
+    let system_prompt = messages[0]["content"].as_str().unwrap();
+    assert!(system_prompt.contains("Local date: 2026-12-24"));
+    assert!(system_prompt.contains("shifts to a new topic"));
+    let old_assistant = messages[2]["content"].as_str().unwrap();
+    assert!(old_assistant.contains("[早期无关话题摘要]"));
+    assert!(!old_assistant.contains("如果你想换一首"));
+    assert!(old_assistant.len() < 300);
+
+    // 导出诊断日志应记录 topicShifted=true 且不泄露密钥
+    let logs = db.run(json!({"op":"export_logs","thread":1}));
+    assert!(logs["report"].as_str().unwrap().contains("Suyori 诊断日志"));
+    assert!(logs["events"].to_string().contains("\"topicShifted\":true"));
+}
+
+#[test]
+fn harness_step_and_append_enforce_dedup_truncation_and_circuit_breaker() {
+    let db = Workspace::new();
+    let tool_resp = |id: &str, name: &str, args: Value| {
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"先查一下","tool_calls":[{
+            "type":"function","id":id,"function":{"name":name,"arguments":args.to_string()}
+        }]}}]})
+    };
+    let req =
+        json!({"messages":[{"role":"system","content":"sys"},{"role":"user","content":"查歌"}]});
+
+    // 第 1 步：正常调用 list_files，带分页和排序
+    let s1 = db.run(json!({
+        "op":"harness_step","api":"chat",
+        "response": tool_resp("c1", "list_files", json!({"scope":"device","path":"Music","sort":"modified","order":"desc","offset":0,"limit":50}))
+    }));
+    assert_eq!(s1["done"], false);
+    assert_eq!(s1["duplicate"], false);
+    assert_eq!(s1["step"], 1);
+    assert_eq!(s1["items"][0]["content"], "先查一下");
+
+    // 构造超大回执（> 24 KiB），harness_append 自动裁剪并保持合法 JSON
+    let huge_entries: Vec<Value> = (0..400)
+        .map(|i| json!({"name": format!("VeryLongSongFileName_{i:04}_[mqms2].mgg2.flac"), "directory": false, "size": 5700000, "modified": "2026-12-24 03:48"}))
+        .collect();
+    let a1 = db.run(json!({
+        "op":"harness_append","api":"chat","request":req,"state":s1["state"],
+        "items":s1["items"],"callId":"c1","name":"list_files",
+        "receipt":{"path":"Music","total":400,"files":400,"folders":0,"entries":huge_entries,"has_more":false,"truncated":false}
+    }));
+    assert_eq!(a1["receiptTruncated"], true);
+    assert_eq!(a1["forceText"], false);
+    let tool_content = a1["request"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let parsed_receipt: Value = serde_json::from_str(tool_content).unwrap();
+    assert_eq!(parsed_receipt["total"], 400);
+    assert_eq!(parsed_receipt["receipt_truncated"], true);
+
+    // 第 2 步：完全相同的调用被检测为 duplicate
+    let s2 = db.run(json!({
+        "op":"harness_step","api":"chat","state":a1["state"],
+        "response": tool_resp("c2", "list_files", json!({"scope":"device","path":"Music","sort":"modified","order":"desc","offset":0,"limit":50}))
+    }));
+    assert_eq!(s2["duplicate"], true);
+
+    // 连续 3 次同一工具报错触发熔断 forceText=true
+    let mut state = s2["state"].clone();
+    let mut cur_req = a1["request"].clone();
+    for i in 1..=3 {
+        let step = db.run(json!({
+            "op":"harness_step","api":"chat","state":state,
+            "response": tool_resp(&format!("err{i}"), "read_text_file", json!({"scope":"workspace","path":format!("missing{i}.txt")}))
+        }));
+        let app = db.run(json!({
+            "op":"harness_append","api":"chat","request":cur_req,"state":step["state"],
+            "items":step["items"],"callId":format!("err{i}"),"name":"read_text_file",
+            "receipt":{"error":"not_found"}
+        }));
+        state = app["state"].clone();
+        cur_req = app["request"].clone();
+        assert_eq!(app["forceText"], i == 3);
+    }
+    assert_eq!(cur_req["tool_choice"], "none");
+}
+
+#[test]
+fn new_file_tools_and_log_redaction_work() {
+    let db = Workspace::new();
+    let inspect = |name: &str, args: Value| {
+        db.run(json!({"op":"inspect","api":"chat","response":{"choices":[{"finish_reason":"tool_calls",
+        "message":{"tool_calls":[{"type":"function","id":"t1","function":{"name":name,"arguments":args.to_string()}}]}}]}}))
+    };
+
+    // edit_text_file 校验
+    let ok_edit = inspect(
+        "edit_text_file",
+        json!({"scope":"workspace","path":"todo.md","old_text":"旧","new_text":"新"}),
+    );
+    assert_eq!(ok_edit["name"], "edit_text_file");
+    assert!(inspect(
+        "edit_text_file",
+        json!({"scope":"workspace","path":"todo.md","old_text":"","new_text":"新"})
+    )["error"]
+        .is_string());
+    assert!(inspect(
+        "edit_text_file",
+        json!({"scope":"workspace","path":"todo.md","old_text":"同","new_text":"同"})
+    )["error"]
+        .is_string());
+
+    // open_file 校验
+    assert_eq!(
+        inspect("open_file", json!({"scope":"device","path":"Music/a.mp3"}))["args"],
+        json!({"scope":"device","path":"Music/a.mp3"})
+    );
+    assert!(inspect("open_file", json!({"scope":"device","path":""}))["error"].is_string());
+
+    // 日志脱敏校验：绝不泄露 Bearer / sk- 密钥与文件正文
+    db.run(json!({
+        "op":"log_event","category":"network","level":"error",
+        "summary":"请求失败 Bearer super_secret_token_value sk-1234567890abcdef1234",
+        "detail":{"content":"隐私文件正文","api_key":"sk-abcdefghijkl123456","status":401}
+    }));
+    let exported = db.run(json!({"op":"export_logs"}));
+    let report = exported["report"].as_str().unwrap();
+    assert!(!report.contains("super_secret_token_value"));
+    assert!(!report.contains("sk-1234567890abcdef1234"));
+    assert!(!report.contains("sk-abcdefghijkl123456"));
+    assert!(!report.contains("隐私文件正文"));
+    assert!(report.contains("[REDACTED"));
 }

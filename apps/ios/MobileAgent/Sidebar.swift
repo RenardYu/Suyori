@@ -48,6 +48,7 @@ struct Sidebar: View {
                     if !searching {
                         entry(.models, "slider.horizontal.3", "模型配置", store.effective?.label ?? "选择模型")
                         entry(.access, "checkmark.shield", "操作权限", store.mode.label)
+                        entry(.logs, "doc.text.magnifyingglass", "诊断日志", "导出")
                         Divider().padding(.vertical, 18)
                     }
                     Text(searching ? "搜索结果" : "最近记录").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 6)
@@ -97,6 +98,61 @@ struct Sidebar: View {
                 Spacer()
                 Text(value).font(.footnote).foregroundStyle(.secondary)
             }.frame(minHeight: 56).contentShape(Rectangle())
+        }
+    }
+}
+
+struct DiagnosticsSheet: View {
+    @ObservedObject var store: Workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentOnly: Bool
+    @State private var report = "正在读取日志…"
+    @State private var loading = true
+    @State private var copied = false
+
+    init(store: Workspace) {
+        self.store = store
+        _currentOnly = State(initialValue: store.current != nil)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("仅包含上下文装配、工具调用与错误分类，已自动剔除 API Key、鉴权头和文件正文，可直接导出排查问题。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if store.current != nil {
+                    Picker("范围", selection: $currentOnly) {
+                        Text("当前对话").tag(true)
+                        Text("全部记录").tag(false)
+                    }.pickerStyle(.segmented)
+                }
+                ScrollView {
+                    Text(report).font(.caption.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }.background(mist.opacity(0.6), in: .rect(cornerRadius: 12))
+                HStack(spacing: 12) {
+                    ShareLink(item: report, subject: Text("Suyori 诊断日志")) {
+                        Label("导出分享日志", systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).disabled(loading)
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = report
+                        copied = true
+                    }.buttonStyle(.bordered).disabled(loading)
+                }
+            }.padding(20)
+                .navigationTitle("诊断日志").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+                .task(id: currentOnly) {
+                    loading = true
+                    copied = false
+                    do {
+                        report = try await store.exportDiagnosticLogs(currentOnly: currentOnly)
+                    } catch {
+                        report = "无法读取诊断日志，请稍后重试。"
+                    }
+                    loading = false
+                }
         }
     }
 }
