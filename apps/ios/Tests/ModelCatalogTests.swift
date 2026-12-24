@@ -703,7 +703,8 @@ extension ModelCatalogTests {
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
             let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
             seen = messages.filter { $0["role"] as? String == "tool" }.compactMap { $0["content"] as? String }
-            guard seen.count < 20 else {
+            // 连续 2 次 duplicate_call 后（共第 3 步）即触发防空转熔断，强制下一轮 tool_choice=none 收尾。
+            guard seen.count < 3 else {
                 XCTAssertEqual(request["tool_choice"] as? String, "none")
                 return Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"列完了"}}]}"#.utf8)
             }
@@ -721,7 +722,7 @@ extension ModelCatalogTests {
         store.input = "列出工作区"
         await store.send()
         for _ in 0..<300 where store.waiting || store.busy { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(seen.count, 20)
+        XCTAssertEqual(seen.count, 3)
         XCTAssertTrue(seen.first?.contains(#""entries""#) == true)
         XCTAssertTrue(seen.dropFirst().allSatisfy { $0 == #"{"error":"duplicate_call"}"# })
         XCTAssertEqual(store.tasks.first?.text, "列完了")
