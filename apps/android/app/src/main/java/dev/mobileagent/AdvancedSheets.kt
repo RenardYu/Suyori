@@ -247,7 +247,7 @@ internal fun LabSheet(store: Workspace, close: () -> Unit) {
                         Text("启用混合 GUI Agent（Layer 3）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         Text("允许模型在确认后观察紧凑无障碍树并执行点击/滑动，或调用白名单 Shizuku 命令。", fontSize = 12.sp, color = quiet)
                     }
-                    Switch(checked = store.guiAgentEnabled, onCheckedChange = { store.setGuiAgentEnabled(it) })
+                    Switch(checked = store.guiAgentEnabled, onCheckedChange = { store.updateGuiAgent(it) })
                 }
             }
 

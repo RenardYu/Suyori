@@ -122,7 +122,7 @@ class Workspace @JvmOverloads constructor(
     private val labPrefs = app.getSharedPreferences("suyori-lab", 0)
     var guiAgentEnabled by mutableStateOf(labPrefs.getBoolean("gui_agent", false))
         private set
-    fun setGuiAgentEnabled(enabled: Boolean) {
+    fun updateGuiAgent(enabled: Boolean) {
         guiAgentEnabled = enabled
         labPrefs.edit().putBoolean("gui_agent", enabled).apply()
         if (!enabled) SuyoriAccessibilityService.emergencyPaused = false

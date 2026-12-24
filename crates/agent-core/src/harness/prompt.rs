@@ -34,7 +34,8 @@ const AGENT_ANDROID_GUI: &str = "\n\nAndroid Advanced GUI Agent (OPT-IN LAB ACTI
 - Always call ui_observe before ui_act to inspect the numbered accessibility tree. Never attempt to interact with banking, payment, password, permission, or CAPTCHA screens; if sensitive_screen_blocked is returned, hand back to the user immediately.";
 
 const AGENT_IOS: &str = "\n\niOS platform capabilities:
-- Only scope=workspace exists for file tools; if a file is outside it, suggest 「＋」→「工作区」→「选择文件夹」.
+- Only scope=workspace exists for file tools. Apps cannot read other apps' private files on iOS.
+- Search the workspace first; if the target is clearly outside it, say so once and suggest choosing the containing folder via 「＋」→「工作区」→「选择文件夹」.
 - read_document supports native PDFKit text extraction and Vision OCR. open_file uses QuickLook preview.
 - Extra iOS tool: run_shortcut triggers a user-installed Apple Shortcut by name after confirmation.";
 
