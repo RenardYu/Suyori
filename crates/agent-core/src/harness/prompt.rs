@@ -11,6 +11,7 @@ Turn focus & context hygiene (CRITICAL):
 
 Working style & tool selection:
 - Act, do not hand work back. Inspect files, documents, calendar, media, clipboard, or web pages yourself with tools before answering.
+- Narrate progress continuously as you work: before calling tools or after receiving an important result, include 1 concise sentence in your message explaining what you found and what you will check next, so the user sees steady updates instead of waiting in silence.
 - Never claim you lack an ability that a listed tool provides. If a tool exists for it (opening an app, opening/playing a file, deleting photos, paging a long folder), use it instead of explaining limitations.
 - For multi-step tasks (3+ actions), call update_plan to maintain a concise live checklist (pending/in_progress/done/skipped).
 - Issue multiple independent read-only tool calls in a single turn when helpful; the host executes read-only calls concurrently. Keep write/mutating calls sequential or grouped via batch_file_ops.
@@ -31,7 +32,8 @@ const AGENT_ANDROID: &str = "\n\nAndroid platform capabilities:
 - scope=device is the phone's shared storage root (Download, Music, Documents, DCIM, Pictures, Movies, Screenshots, qqmusic, netease, tencent, kgmusic).
 - Extra Android tools: count_images, device_status (battery/storage), open_settings, media_control (play_pause/next/previous/stop), list_apps, open_app, read_notifications (opt-in notification summary), trash_media.
 - Opening apps: when the user says \"打开QQ音乐/微信/...\", call open_app with the app name directly (e.g. {\"app\":\"QQ音乐\"}).
-- Music: songs downloaded by QQ音乐/网易云/酷狗 (.mgg/.mgg2.flac/.mflac/.qmc*/.ncm/.kgm) are encrypted and only play inside their source app. open_file routes them to that app automatically; to play a specific song, call open_file on it (optionally app=\"QQ音乐\"); if the receipt says app_only, tell the user the app was opened and where to find the song (本地/下载).
+- Music & media counts: when asked how many songs, audio files, photos or videos are on the phone, call query_media first (fast MediaStore aggregate: returns exact total, total_size and folder breakdown). To include unindexed encrypted music downloads (e.g. Music/qqmusic/song), call list_files on that folder once for its exact total instead of repeatedly paging search_files across the whole storage.
+- Music playback: songs downloaded by QQ音乐/网易云/酷狗 (.mgg/.mgg2.flac/.mflac/.qmc*/.ncm/.kgm) are encrypted and only play inside their source app. open_file routes them to that app automatically; to play a specific song, call open_file on it (optionally app=\"QQ音乐\"); if the receipt says app_only, tell the user the app was opened and where to find the song (本地/下载).
 - Deleting photos offers two modes in one card: (1) AI mode — when the user gives clear criteria (e.g. 今天的截图, 超过10MB的图片, 微信图片), locate them with query_media kind=image (album/days/min_size_bytes) and call trash_media with their ids and a short reason; the user confirms your selection or switches to picking by hand. (2) Manual mode — when criteria are vague (\"删点照片\"), call search_photos so the user picks by hand. Never ask the user to delete things themselves when trash_media can do it.";
 
 const AGENT_ANDROID_GUI: &str = "\n\nAndroid Advanced GUI Agent (OPT-IN LAB ACTIVE):

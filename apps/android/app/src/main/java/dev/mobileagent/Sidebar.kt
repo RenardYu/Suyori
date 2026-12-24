@@ -49,6 +49,12 @@ internal fun Glyph(name: String, tint: Color = ink) {
                     line(3,6,12,2); line(12,2,21,6); line(21,6,20,16); line(20,16,12,22)
                     line(12,22,4,16); line(4,16,3,6); line(8,12,11,15); line(11,15,16,9)
                 }
+                "高级功能" -> {
+                    drawRoundRect(tint, Offset(4f,4f), Size(6.5f,6.5f), CornerRadius(1.8f), style = Stroke(1.8f))
+                    drawRoundRect(tint, Offset(13.5f,4f), Size(6.5f,6.5f), CornerRadius(1.8f), style = Stroke(1.8f))
+                    drawRoundRect(tint, Offset(4f,13.5f), Size(6.5f,6.5f), CornerRadius(1.8f), style = Stroke(1.8f))
+                    drawRoundRect(tint, Offset(13.5f,13.5f), Size(6.5f,6.5f), CornerRadius(1.8f), style = Stroke(1.8f))
+                }
                 "诊断日志" -> {
                     drawRoundRect(tint, Offset(5f,3f), Size(14f,18f), CornerRadius(2.5f), style = Stroke(1.8f))
                     line(8,9,16,9); line(8,13,16,13); line(8,17,13,17)
@@ -104,10 +110,7 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                     items(listOf(
                         "模型配置" to Panel.MODELS,
                         "操作权限" to Panel.ACCESS,
-                        "记忆与规则" to Panel.MEMORY,
-                        "技能与 MCP" to Panel.SKILLS,
-                        "高级实验室" to Panel.LAB,
-                        "诊断日志" to Panel.LOGS
+                        "高级功能" to Panel.ADVANCED
                     )) { (label, panel) ->
                         Row(Modifier.fillMaxWidth().clickable { show(panel) }.heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(label)
@@ -115,10 +118,7 @@ internal fun Sidebar(store: Workspace, show: (Panel) -> Unit, close: () -> Unit)
                             Text(when (panel) {
                                 Panel.MODELS -> store.effective?.label ?: "选择模型"
                                 Panel.ACCESS -> store.mode.label
-                                Panel.MEMORY -> "管理"
-                                Panel.SKILLS -> "扩展"
-                                Panel.LAB -> if (store.guiAgentEnabled) "已启用" else "关闭"
-                                else -> "导出"
+                                else -> if (store.guiAgentEnabled) "实验室已开" else "技能 · 记忆 · 日志"
                             }, color = quiet, fontSize = 13.sp)
                         }
                     }

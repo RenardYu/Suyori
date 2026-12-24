@@ -299,27 +299,63 @@ internal object OsTools {
         val order = if (sort == "size") "${MediaStore.MediaColumns.SIZE} DESC" else "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
         val items = JSONArray()
         val zone = ZoneId.systemDefault()
+        var total = 0
+        var totalSize = 0L
+        val folderCounts = HashMap<String, Int>()
+        val folderSizes = HashMap<String, Long>()
         context.contentResolver.query(
             uri, proj.toTypedArray(),
             selParts.joinToString(" AND ").ifEmpty { null },
             selArgs.ifEmpty { null }?.toTypedArray(),
             order
         )?.use { c ->
-            while (c.moveToNext() && items.length() < limit) {
-                val obj = JSONObject()
-                    .put("name", c.getString(0).orEmpty())
-                    .put("size", c.getLong(1))
-                    .put("modified", Instant.ofEpochSecond(c.getLong(2)).atZone(zone).format(dateTimeFmt))
-                // 媒体库 ID 供 trash_media 精确指定要删除的照片。
-                if (kind != "audio") obj.put("id", c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)))
-                if (Build.VERSION.SDK_INT >= 29) {
-                    obj.put("album", c.getString(3).orEmpty())
-                    obj.put("path", c.getString(4).orEmpty().trimEnd('/') + "/" + c.getString(0).orEmpty())
+            val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            while (c.moveToNext()) {
+                val name = c.getString(0).orEmpty()
+                val size = c.getLong(1)
+                total++
+                totalSize += size
+                val folderKey = if (Build.VERSION.SDK_INT >= 29) {
+                    c.getString(4).orEmpty().trimEnd('/').ifEmpty { c.getString(3).orEmpty().ifEmpty { "根目录" } }
+                } else "媒体库"
+                folderCounts[folderKey] = (folderCounts[folderKey] ?: 0) + 1
+                folderSizes[folderKey] = (folderSizes[folderKey] ?: 0L) + size
+                if (items.length() < limit) {
+                    val obj = JSONObject()
+                        .put("name", name)
+                        .put("size", size)
+                        .put("modified", Instant.ofEpochSecond(c.getLong(2)).atZone(zone).format(dateTimeFmt))
+                    // 媒体库 ID 供 trash_media 精确指定要删除的照片。
+                    if (kind != "audio") obj.put("id", c.getLong(idCol))
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        obj.put("album", c.getString(3).orEmpty())
+                        obj.put("path", c.getString(4).orEmpty().trimEnd('/') + "/" + name)
+                    }
+                    items.put(obj)
                 }
-                items.put(obj)
             }
         }
-        return JSONObject().put("kind", kind).put("count", items.length()).put("items", items)
+        val folders = JSONArray()
+        folderCounts.entries.sortedByDescending { it.value }.take(15).forEach { (folder, cnt) ->
+            folders.put(
+                JSONObject()
+                    .put("folder", folder)
+                    .put("count", cnt)
+                    .put("size", folderSizes[folder] ?: 0L)
+            )
+        }
+        val out = JSONObject()
+            .put("kind", kind)
+            .put("total", total)
+            .put("total_size", totalSize)
+            .put("returned", items.length())
+            .put("count", items.length())
+            .put("folders", folders)
+            .put("items", items)
+        if (kind == "audio") {
+            out.put("note", "MediaStore 统计不含 .nomedia 目录或未被系统索引的加密下载格式（如 QQ 音乐 .mgg/.mflac），如需核对加密歌曲目录可对具体目录调用一次 list_files。")
+        }
+        return out
     }
 
     fun mediaControl(context: Context, action: String): JSONObject {

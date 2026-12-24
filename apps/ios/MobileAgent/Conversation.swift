@@ -67,6 +67,9 @@ private struct Turn: View {
     private var playing: Bool { store.playing == job.id }
     private var text: String { playing ? store.preview : job.text }
     private var lines: [ActivityLine] { job.status == "planning" && playing ? store.activity : job.activity }
+    private var timelineNodes: [TimelineNode] {
+        job.status == "planning" && (live || playing) ? store.liveTimeline : store.timeline(for: job.id)
+    }
     private var planSteps: [PlanStep] { job.status == "planning" && playing ? store.livePlan : job.plan }
     @State private var planExpanded = true
 
@@ -111,9 +114,16 @@ private struct Turn: View {
                     }
                 }.padding(12).background(Color(white: 0.965), in: .rect(cornerRadius: 12))
             }
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                if !line.text.isEmpty { MarkdownView(content: line.text) }
-                Label(line.label, systemImage: "terminal").font(.subheadline).foregroundStyle(.secondary)
+            if !timelineNodes.isEmpty {
+                LiveTimelineList(nodes: timelineNodes, live: live)
+            } else {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    if !line.text.isEmpty { MarkdownView(content: line.text) }
+                    HStack(spacing: 8) {
+                        Circle().fill(line.label.hasPrefix("已完成") ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                        Text(line.label).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
             }
             if !text.isEmpty { reply }
             if !live && !playing && job.status == "saved" && !job.text.isEmpty {
@@ -436,6 +446,116 @@ struct MarkdownView: View {
                     }.overlay(RoundedRectangle(cornerRadius: 12).stroke(mist, lineWidth: 1))
                         .clipShape(.rect(cornerRadius: 12))
                 }
+            }
+        }
+    }
+}
+
+private struct LiveTimelineList: View {
+    let nodes: [TimelineNode]
+    let live: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(nodes) { node in
+                    switch node.kind {
+                    case .message:
+                        if !node.title.isEmpty { MarkdownView(content: node.title) }
+                    case .thought:
+                        let ms = node.elapsedMs ?? max(1000, Int(context.date.timeIntervalSince(node.startedAt) * 1000))
+                        HStack(spacing: 8) {
+                            if node.status == .running && live {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Circle().fill(Color.secondary.opacity(0.6)).frame(width: 7, height: 7)
+                            }
+                            Text(node.status == .running && live ? "思考中 · \(max(1, ms / 1000))s" : "已思考 \(Self.formatMs(ms))")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    case .tool:
+                        TimelineToolRow(node: node, live: live, now: context.date)
+                    }
+                }
+            }
+        }
+    }
+
+    static func formatMs(_ ms: Int) -> String {
+        if ms < 1000 { return "\(ms)ms" }
+        if ms < 10_000 { return String(format: "%.1fs", Double(ms) / 1000.0) }
+        return "\(ms / 1000)s"
+    }
+}
+
+private struct TimelineToolRow: View {
+    let node: TimelineNode
+    let live: Bool
+    let now: Date
+    @State private var expanded: Bool
+
+    init(node: TimelineNode, live: Bool, now: Date) {
+        self.node = node
+        self.live = live
+        self.now = now
+        _expanded = State(initialValue: node.status != .done)
+    }
+
+    var body: some View {
+        let ms = node.elapsedMs ?? max(1000, Int(now.timeIntervalSince(node.startedAt) * 1000))
+        let dotColor: Color = switch node.status {
+        case .done: .green
+        case .waitingConfirm: .orange
+        case .error: .red
+        case .skipped: .secondary
+        case .running: accent
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    if node.status == .running && live {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Circle().fill(dotColor).frame(width: 7, height: 7)
+                    }
+                    if !node.toolTag.isEmpty {
+                        Text(node.toolTag)
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(ink)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(mist, in: .rect(cornerRadius: 5))
+                    }
+                    Text(node.title).font(.footnote).foregroundStyle(node.status == .running ? ink : .secondary).lineLimit(1)
+                    Spacer()
+                    let note = node.status == .running && live ? "\(max(1, ms / 1000))s" : ([node.badge, LiveTimelineList.formatMs(ms)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text(note).font(.caption2).foregroundStyle(.secondary)
+                }
+            }.buttonStyle(.plain)
+            if expanded && (!node.inputPreview.isEmpty || !node.outputPreview.isEmpty) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !node.inputPreview.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("IN").font(.caption2.monospaced().bold()).foregroundStyle(.secondary).frame(width: 26, alignment: .leading)
+                            Text(node.inputPreview).font(.caption.monospaced()).foregroundStyle(ink).lineLimit(3)
+                        }
+                    }
+                    if !node.outputPreview.isEmpty {
+                        if !node.inputPreview.isEmpty { Divider() }
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("OUT").font(.caption2.monospaced().bold()).foregroundStyle(.secondary).frame(width: 26, alignment: .leading)
+                            Text(node.outputPreview).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(6)
+                        }
+                    } else if node.status == .running && live {
+                        if !node.inputPreview.isEmpty { Divider() }
+                        HStack(spacing: 8) {
+                            Text("OUT").font(.caption2.monospaced().bold()).foregroundStyle(.secondary).frame(width: 26, alignment: .leading)
+                            Text("正在执行…").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                }.padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(Color(white: 0.97), in: .rect(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(mist, lineWidth: 1))
+                    .padding(.leading, 14)
             }
         }
     }

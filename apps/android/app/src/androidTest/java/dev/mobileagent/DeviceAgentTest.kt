@@ -6,6 +6,7 @@ import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -31,6 +32,57 @@ class DeviceAgentTest {
         assertTrue(runCatching { DeviceAction.parse("trash_media", JSONObject().put("ids", org.json.JSONArray(listOf(1, 1)))) }.isFailure)
         assertTrue(AccessMode.FULL.allows(DeviceAction.OpenApp("微信", "com.tencent.mm")))
         assertFalse(AccessMode.ASK.allows(DeviceAction.OpenApp("微信", "com.tencent.mm")))
+    }
+
+    // 回归测试：并行只读工具在互斥确认下不死锁，且完整触发实时时间线回调并脱敏 IN/OUT。
+    @Test fun parallelReadOnlyBatchObserverAndFormatting() = runBlocking {
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val lock = kotlinx.coroutines.sync.Mutex()
+        var turn = 0
+        val initReq = JSONObject().put("model", "deepseek-flash").put("messages", org.json.JSONArray()
+            .put(JSONObject().put("role", "system").put("content", "sys"))
+            .put(JSONObject().put("role", "user").put("content", "看音乐")))
+        val observer = object : AgentObserver {
+            override suspend fun onModelStart(round: Int) { events.add("mStart:$round") }
+            override suspend fun onModelDone(round: Int, elapsedMs: Long, hasToolCalls: Boolean) { events.add("mDone:$round:$hasToolCalls") }
+            override suspend fun onToolStart(callId: String, action: DeviceAction, args: JSONObject) { events.add("tStart:$callId") }
+            override suspend fun onToolDone(callId: String, action: DeviceAction, receipt: JSONObject, elapsedMs: Long) { events.add("tDone:$callId") }
+        }
+        val finalResp = runAgent("chat", initReq, {
+            turn++
+            if (turn == 1) {
+                JSONObject().put("choices", org.json.JSONArray().put(JSONObject()
+                    .put("finish_reason", "tool_calls")
+                    .put("message", JSONObject().put("content", "我同时查看两个目录。").put("tool_calls", org.json.JSONArray()
+                        .put(JSONObject().put("type", "function").put("id", "c1").put("function", JSONObject()
+                            .put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Music").toString())))
+                        .put(JSONObject().put("type", "function").put("id", "c2").put("function", JSONObject()
+                            .put("name", "list_files").put("arguments", JSONObject().put("scope", "device").put("path", "Download").toString()))))))
+            } else {
+                JSONObject().put("choices", org.json.JSONArray().put(JSONObject()
+                    .put("finish_reason", "stop")
+                    .put("message", JSONObject().put("content", "共查到 10 首"))))
+            }
+        }, planMode = false, observer = observer) { _, action ->
+            lock.withLock {
+                kotlinx.coroutines.delay(10)
+            }
+            JSONObject().put("path", (action as DeviceAction.ListFiles).path).put("total", 5).put("entries", org.json.JSONArray())
+        }
+        assertEquals(2, turn)
+        assertTrue(finalResp.toString().contains("共查到 10 首"))
+        assertTrue(events.contains("mStart:1") && events.contains("mDone:1:true"))
+        assertTrue(events.contains("tStart:c1") && events.contains("tStart:c2"))
+        assertTrue(events.contains("tDone:c1") && events.contains("tDone:c2"))
+        assertTrue(events.contains("mStart:2") && events.contains("mDone:2:false"))
+        // 脱敏校验：create_text_file 的正文绝不直接出现在 IN 摘要里。
+        val hidden = formatToolInput(
+            DeviceAction.CreateFile(Scope.WORKSPACE, "note.txt", "TOP_SECRET_TEXT"),
+            JSONObject().put("scope", "workspace").put("path", "note.txt").put("content", "TOP_SECRET_TEXT")
+        )
+        assertFalse(hidden.contains("TOP_SECRET_TEXT"))
+        val outSummary = formatToolOutput(JSONObject().put("total", 629).put("total_size", 1048576L).put("returned", 2))
+        assertTrue(outSummary.contains("629"))
     }
 
     @Test fun photoQuestionAndShortFollowUp() {

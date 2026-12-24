@@ -18,7 +18,7 @@ android {
         // 仅打包有 Rust 核心的架构，避免 32 位设备安装后缺少动态库。
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 18
+        versionCode = 19
         versionName = "0.1.0"
     }
     signingConfigs {

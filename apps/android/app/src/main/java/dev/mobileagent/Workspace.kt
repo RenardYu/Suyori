@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -119,6 +121,20 @@ class Workspace @JvmOverloads constructor(
     var planMode by mutableStateOf(false)
         private set
     fun togglePlanMode() { if (!busy && !waiting) planMode = !planMode }
+
+    // 实时执行时间线（思考耗时 + 工具执行状态 + IN/OUT 摘要），以及当前进程内已完成任务的回看缓存。
+    internal var liveTimeline by mutableStateOf<List<TimelineItem>>(emptyList())
+        private set
+    private val completedTimelines = LinkedHashMap<Long, List<TimelineItem>>()
+    internal fun timelineFor(taskId: Long): List<TimelineItem>? = completedTimelines[taskId]
+
+    // 串行化设备确认框与活动持久化，根除并行只读批次在「请求批准」模式下的弹窗覆盖死锁。
+    private val promptMutex = Mutex()
+    private val progressMutex = Mutex()
+
+    private fun updateTimelineNode(nodeId: String, transform: (TimelineItem) -> TimelineItem) {
+        liveTimeline = liveTimeline.map { if (it.id == nodeId) transform(it) else it }
+    }
 
     private val labPrefs = app.getSharedPreferences("suyori-lab", 0)
     var guiAgentEnabled by mutableStateOf(labPrefs.getBoolean("gui_agent", false))
@@ -483,15 +499,17 @@ class Workspace @JvmOverloads constructor(
         fun result(status: String, count: Int = 0, partial: Boolean = false) =
             JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", true)
                 .put("status", status).put("count", count).put("partial", partial)
-        suspend fun ask(request: ToolPrompt) = withContext(Dispatchers.Main) {
-            check(active?.id == id && waiting && !busy)
-            tool = request
-            try {
-                val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
-                if (accepted && request.selected.isNotEmpty()) writing = true
-                accepted
-            } finally {
-                if (tool === request) tool = null
+        suspend fun ask(request: ToolPrompt) = promptMutex.withLock {
+            withContext(Dispatchers.Main) {
+                check(active?.id == id && waiting && !busy)
+                tool = request
+                try {
+                    val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                    if (accepted && request.selected.isNotEmpty()) writing = true
+                    accepted
+                } finally {
+                    if (tool === request) tool = null
+                }
             }
         }
         val automatic = withContext(Dispatchers.Main) {
@@ -523,15 +541,17 @@ class Workspace @JvmOverloads constructor(
         fun result(status: String, count: Int = 0, partial: Boolean = false) =
             JSONObject().put("v", 1).put("op", "search_result").put("id", id).put("photos", true)
                 .put("status", status).put("count", count).put("partial", partial)
-        suspend fun ask(request: ToolPrompt) = withContext(Dispatchers.Main) {
-            check(active?.id == id && waiting && !busy)
-            tool = request
-            try {
-                val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
-                if (accepted && request.selected.isNotEmpty()) writing = true
-                accepted
-            } finally {
-                if (tool === request) tool = null
+        suspend fun ask(request: ToolPrompt) = promptMutex.withLock {
+            withContext(Dispatchers.Main) {
+                check(active?.id == id && waiting && !busy)
+                tool = request
+                try {
+                    val accepted = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                    if (accepted && request.selected.isNotEmpty()) writing = true
+                    accepted
+                } finally {
+                    if (tool === request) tool = null
+                }
             }
         }
         if (!PhotoCount.available(app)) {
@@ -553,18 +573,39 @@ class Workspace @JvmOverloads constructor(
         return if (verified) result("trashed", chosen.size) else result("unverified")
     }
 
-    private suspend fun ask(id: Long, request: ToolPrompt): Boolean = withContext(Dispatchers.Main) {
-        check(active?.id == id && waiting && !busy)
-        tool = request
-        try {
-            request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
-        } finally {
-            if (tool === request) tool = null
+    // 串行化弹出确认框；拿到互斥锁后二次检查会话放行状态，避免同批并行工具互相覆盖或重复弹窗。
+    private suspend fun ask(
+        id: Long,
+        request: ToolPrompt,
+        callId: String? = null,
+        recheckSession: Boolean = false
+    ): Boolean = promptMutex.withLock {
+        val skipped = withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            recheckSession && active?.thread == current && allowsInSession(request.action)
+        }
+        if (skipped) return@withLock true
+        withContext(Dispatchers.Main) {
+            check(active?.id == id && waiting && !busy)
+            if (callId != null) updateTimelineNode("tool-$callId") { it.copy(status = TimelineStatus.WAITING_CONFIRM) }
+            tool = request
+            try {
+                val ok = request.answer.await() && active?.id == id && active?.thread == current && waiting && !busy
+                if (ok && request.rememberSession && request.action.toolKey.isNotEmpty()) {
+                    sessionAllowedTools.add(request.action.toolKey)
+                }
+                ok
+            } finally {
+                if (tool === request) tool = null
+                if (callId != null) updateTimelineNode("tool-$callId") {
+                    if (it.status == TimelineStatus.WAITING_CONFIRM) it.copy(status = TimelineStatus.RUNNING) else it
+                }
+            }
         }
     }
 
     // 文件工具：在同一主线程回合固定批准模式和根目录。系统授权、目标快照和应用内确认依次检查。
-    private suspend fun files(id: Long, provider: Provider, action: DeviceAction.Files): JSONObject {
+    private suspend fun files(id: Long, provider: Provider, action: DeviceAction.Files, callId: String? = null): JSONObject {
         val app = getApplication<Application>()
         fun failure(code: String) = JSONObject().put("error", code)
         val (automatic, workspace) = withContext(Dispatchers.Main) {
@@ -584,7 +625,7 @@ class Workspace @JvmOverloads constructor(
         var approved = automatic
         if (root == null && (!automatic || !reachable(root))) {
             val access = ToolPrompt(action, provider, place = place, needsAccess = true)
-            if (!ask(id, access)) return failure(if (access.permissionDenied) "no_access" else "permission_denied")
+            if (!ask(id, access, callId = callId)) return failure(if (access.permissionDenied) "no_access" else "permission_denied")
             root = locate()
             if (!reachable(root)) return failure("no_access")
             // 用户在同一提示中看到了具体操作并开启权限，视为同意本次调用。
@@ -605,11 +646,8 @@ class Workspace @JvmOverloads constructor(
         }
         if (action is DeviceAction.BatchFileOps) approved = false
         val promptObj = ToolPrompt(action, provider, place = place, snapshot = snapshot)
-        if (!approved && !ask(id, promptObj)) {
+        if (!approved && !ask(id, promptObj, callId = callId, recheckSession = !action.alwaysConfirm)) {
             return failure("permission_denied")
-        }
-        if (promptObj.rememberSession) {
-            withContext(Dispatchers.Main) { sessionAllowedTools.add(action.toolKey) }
         }
         val writes = action is DeviceAction.Write
         if (writes) withContext(Dispatchers.Main) { writing = true }
@@ -660,7 +698,7 @@ class Workspace @JvmOverloads constructor(
         }
     }
 
-    private suspend fun perform(id: Long, provider: Provider, action: DeviceAction): JSONObject {
+    private suspend fun perform(id: Long, provider: Provider, action: DeviceAction, callId: String? = null): JSONObject {
         if (action is DeviceAction.UpdatePlan) {
             withContext(Dispatchers.Main) { livePlan = action.steps }
             engine.setPlan(id, action.steps)
@@ -681,14 +719,15 @@ class Workspace @JvmOverloads constructor(
             return JSONObject().put("status", "deleted").put("key", action.key)
         }
         if (action is DeviceAction.Search) return search(id, provider, action)
-        if (action is DeviceAction.Files) return files(id, provider, action)
+        if (action is DeviceAction.Files) return files(id, provider, action, callId)
         val automatic = withContext(Dispatchers.Main) {
             check(active?.id == id && waiting && !busy)
             active?.thread == current && allowsInSession(action)
         }
         val promptObj = ToolPrompt(action, provider)
-        if (!automatic && !ask(id, promptObj)) return JSONObject().put("error", "permission_denied")
-        if (promptObj.rememberSession) withContext(Dispatchers.Main) { sessionAllowedTools.add(action.toolKey) }
+        if (!automatic && !ask(id, promptObj, callId = callId, recheckSession = !action.alwaysConfirm)) {
+            return JSONObject().put("error", "permission_denied")
+        }
         if (action is DeviceAction.McpCall) {
             return withContext(Dispatchers.IO) {
                 val server = engine.listMcpServers().firstOrNull {
@@ -713,9 +752,11 @@ class Workspace @JvmOverloads constructor(
         playback.start(id)
         activity = emptyList()
         livePlan = emptyList()
+        liveTimeline = emptyList()
         val activePlanMode = planMode
         network = viewModelScope.launch {
             var finished = false
+            var pendingNarration = ""
             val reply = withContext(Dispatchers.IO) {
                 runCatching {
                     if (attachments.isNotEmpty()) {
@@ -725,6 +766,118 @@ class Workspace @JvmOverloads constructor(
                     }
                     val url = URL(provider.taskUrl(api, customBaseUrl))
                     if (request.has("tools")) {
+                        val observer = object : AgentObserver {
+                            override suspend fun onModelStart(round: Int) {
+                                withContext(Dispatchers.Main) {
+                                    if (active?.id != id) return@withContext
+                                    liveTimeline = liveTimeline + TimelineItem(
+                                        id = "thought-$round",
+                                        kind = TimelineKind.THOUGHT,
+                                        title = "思考中",
+                                        status = TimelineStatus.RUNNING
+                                    )
+                                }
+                            }
+
+                            override suspend fun onModelDone(round: Int, elapsedMs: Long, hasToolCalls: Boolean) {
+                                withContext(Dispatchers.Main) {
+                                    if (active?.id != id) return@withContext
+                                    updateTimelineNode("thought-$round") {
+                                        it.copy(status = TimelineStatus.DONE, elapsedMs = elapsedMs)
+                                    }
+                                    // 本轮伴随工具调用输出了自然语言进度说明时，立刻冻结到时间线上并重置流式区，实现边调工具边说话。
+                                    if (hasToolCalls) {
+                                        val spoken = playback.target.trim()
+                                        if (spoken.isNotEmpty()) {
+                                            pendingNarration = spoken
+                                            liveTimeline = liveTimeline + TimelineItem(
+                                                id = "msg-$round",
+                                                kind = TimelineKind.MESSAGE,
+                                                title = spoken,
+                                                status = TimelineStatus.DONE
+                                            )
+                                        }
+                                        playback.start(id)
+                                    }
+                                }
+                            }
+
+                            override suspend fun onToolStart(callId: String, action: DeviceAction, args: JSONObject) {
+                                withContext(Dispatchers.Main) {
+                                    if (active?.id != id) return@withContext
+                                    liveTimeline = liveTimeline + TimelineItem(
+                                        id = "tool-$callId",
+                                        kind = TimelineKind.TOOL,
+                                        title = action.label,
+                                        toolTag = toolDisplayTag(action.toolKey),
+                                        inputPreview = formatToolInput(action, args),
+                                        status = TimelineStatus.RUNNING
+                                    )
+                                }
+                            }
+
+                            override suspend fun onToolDone(callId: String, action: DeviceAction, receipt: JSONObject, elapsedMs: Long) {
+                                val statusCode = receipt.optString("error", receipt.optString("status"))
+                                val status = when (statusCode) {
+                                    "denied", "permission_denied" -> "已拒绝"
+                                    "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match", "plan_mode_blocked", "duplicate_call" -> "已跳过"
+                                    "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened", "updated", "batch_done", "launched", "app_only", "sent" -> "已完成"
+                                    else -> "未完成"
+                                }
+                                val nodeStatus = when (status) {
+                                    "已完成" -> TimelineStatus.DONE
+                                    "已跳过" -> TimelineStatus.SKIPPED
+                                    else -> TimelineStatus.ERROR
+                                }
+                                val badge = when {
+                                    receipt.has("total_matches") -> "共 " + receipt.getInt("total_matches") +
+                                        (if (receipt.optBoolean("truncated")) "+" else "") + " 项"
+                                    receipt.has("total") -> "共 " + receipt.getInt("total") + " 项"
+                                    receipt.optJSONArray("matches") != null -> receipt.getJSONArray("matches").length().toString() +
+                                        (if (receipt.optBoolean("truncated")) "+" else "") + " 项"
+                                    else -> ""
+                                }
+                                val detail = if (badge.isNotEmpty()) "（$badge）" else ""
+                                val outPreview = formatToolOutput(receipt)
+                                engine.logEvent(
+                                    category = "tool_exec",
+                                    summary = "${action.toolKey.ifEmpty { action.javaClass.simpleName }} -> ${statusCode.ifEmpty { "ok" }} (${elapsedMs}ms)",
+                                    level = if (receipt.has("error")) "warn" else "info",
+                                    task = id,
+                                    detail = JSONObject()
+                                        .put("elapsedMs", elapsedMs)
+                                        .put("error", receipt.optString("error"))
+                                        .put("total", receipt.optInt("total", receipt.optInt("total_matches", -1)))
+                                        .put("returned", receipt.optInt("returned", -1))
+                                        .put("truncated", receipt.optBoolean("truncated", false))
+                                        .put("label", action.label.take(120))
+                                        .put("hint", receipt.optString("hint").take(200))
+                                )
+                                // 串行持久化活动行，避免并行批次的 step index 冲突。
+                                progressMutex.withLock {
+                                    withContext(Dispatchers.Main) {
+                                        if (active?.id != id) return@withContext
+                                        updateTimelineNode("tool-$callId") {
+                                            it.copy(
+                                                status = nodeStatus,
+                                                elapsedMs = elapsedMs,
+                                                badge = badge,
+                                                outputPreview = outPreview
+                                            )
+                                        }
+                                        val label = action.label.let {
+                                            if (it.length <= 240) it else it.take(116).dropLastWhile(Char::isHighSurrogate) +
+                                                "…" + it.takeLast(116).dropWhile(Char::isLowSurrogate)
+                                        }
+                                        val spoken = pendingNarration
+                                        pendingNarration = ""
+                                        val line = ActivityLine(spoken, status + " · " + label + detail)
+                                        engine.progress(id, activity.size, line)
+                                        activity = activity + line
+                                    }
+                                }
+                            }
+                        }
                         runAgent(api, request, { body ->
                             val stream = WorkStream(api)
                             val result = transport(url, token, body) { seq, frame ->
@@ -733,52 +886,8 @@ class Workspace @JvmOverloads constructor(
                                 }
                             }
                             stream.response ?: result
-                        }, planMode = activePlanMode) { action ->
-                            val startedAt = System.currentTimeMillis()
-                            val receipt = perform(id, provider, action)
-                            val elapsedMs = System.currentTimeMillis() - startedAt
-                            val statusCode = receipt.optString("error", receipt.optString("status"))
-                            val status = when (statusCode) {
-                                "denied", "permission_denied" -> "已拒绝"
-                                "exists", "changed", "not_empty", "not_found_in_file", "ambiguous_match", "plan_mode_blocked" -> "已跳过"
-                                "", "viewed", "trashed", "deleted", "created", "overwritten", "edited", "folder_created", "moved", "opened", "updated", "batch_done", "launched", "app_only", "sent" -> "已完成"
-                                else -> "未完成"
-                            }
-                            engine.logEvent(
-                                category = "tool_exec",
-                                summary = "${action.toolKey.ifEmpty { action.javaClass.simpleName }} -> ${statusCode.ifEmpty { "ok" }} (${elapsedMs}ms)",
-                                level = if (receipt.has("error")) "warn" else "info",
-                                task = id,
-                                detail = JSONObject()
-                                    .put("elapsedMs", elapsedMs)
-                                    .put("error", receipt.optString("error"))
-                                    .put("total", receipt.optInt("total", receipt.optInt("total_matches", -1)))
-                                    .put("returned", receipt.optInt("returned", -1))
-                                    .put("truncated", receipt.optBoolean("truncated", false))
-                                    .put("label", action.label.take(120))
-                                    .put("hint", receipt.optString("hint").take(200))
-                            )
-                            // 查找和列目录在活动行显示精确总数或返回数。
-                            val detail = when {
-                                receipt.has("total_matches") -> "（共 " + receipt.getInt("total_matches") +
-                                    (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
-                                receipt.has("total") -> "（共 " + receipt.getInt("total") + " 项）"
-                                receipt.optJSONArray("matches") != null -> "（" + receipt.getJSONArray("matches").length() +
-                                    (if (receipt.optBoolean("truncated")) "+" else "") + " 项）"
-                                else -> ""
-                            }
-                            withContext(Dispatchers.Main) {
-                                check(active?.id == id)
-                                // 完整路径保留在确认提示，活动行限制在核心的字节上限内。
-                                val label = action.label.let {
-                                    if (it.length <= 240) it else it.take(116).dropLastWhile(Char::isHighSurrogate) +
-                                        "…" + it.takeLast(116).dropWhile(Char::isLowSurrogate)
-                                }
-                                val line = ActivityLine(playback.target, status + " · " + label + detail)
-                                engine.progress(id, activity.size, line)
-                                activity = activity + line
-                                playback.start(id)
-                            }
+                        }, planMode = activePlanMode, observer = observer) { callId, action ->
+                            val receipt = perform(id, provider, action, callId)
                             if (action is DeviceAction.Search) {
                                 check(engine.execute(receipt).error == null)
                                 finished = true
@@ -799,6 +908,18 @@ class Workspace @JvmOverloads constructor(
             operation?.join()
             writing = false
             if (active?.id == id) {
+                if (liveTimeline.isNotEmpty()) {
+                    // 缓存本轮完整时间线，结束后仍可展开查看思考耗时与 IN/OUT。
+                    completedTimelines[id] = liveTimeline.map {
+                        if (it.status == TimelineStatus.RUNNING || it.status == TimelineStatus.WAITING_CONFIRM) {
+                            it.copy(status = TimelineStatus.SKIPPED, elapsedMs = it.elapsedMs ?: (System.currentTimeMillis() - it.startedAt))
+                        } else it
+                    }
+                    while (completedTimelines.size > 20) {
+                        val oldest = completedTimelines.keys.firstOrNull() ?: break
+                        completedTimelines.remove(oldest)
+                    }
+                }
                 waiting = false
                 if (finished) {
                     execute("list")

@@ -36,7 +36,7 @@ internal val ink = Color(0xFF181A1E)
 internal val mist = Color(0xFFEFEFF1)
 internal val quiet = Color(0xFF686A71)
 internal val amber = Color(0xFFA34518)
-internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES, LOGS, MEMORY, SKILLS, LAB }
+internal enum class Panel { MODELS, ACCESS, CLEAR, UPDATES, FILES, ADVANCED, MEMORY }
 
 @Composable
 internal fun Home(store: Workspace = viewModel()) {
@@ -84,10 +84,8 @@ internal fun Home(store: Workspace = viewModel()) {
         Panel.FILES -> FilePanel(store) { panel = null }
         Panel.UPDATES -> UpdateSheet(store) { panel = null }
         Panel.ACCESS -> AccessSheet(store) { panel = null }
-        Panel.LOGS -> DiagnosticsSheet(store) { panel = null }
-        Panel.MEMORY -> MemorySheet(store) { panel = null }
-        Panel.SKILLS -> SkillsMcpSheet(store) { panel = null }
-        Panel.LAB -> LabSheet(store) { panel = null }
+        Panel.ADVANCED -> AdvancedHubSheet(store, AdvancedTab.SKILLS) { panel = null }
+        Panel.MEMORY -> AdvancedHubSheet(store, AdvancedTab.MEMORY) { panel = null }
         Panel.CLEAR -> AlertDialog(onDismissRequest = { panel = null }, title = { Text("清空全部历史？") },
             text = { Text("所有已结束的对话记录都会从本机删除，包括最近 30 条以外的记录。") },
             confirmButton = { TextButton({ panel = null; store.clearHistory() }) { Text("清空历史", color = Color.Red) } },
@@ -177,6 +175,7 @@ private fun Turn(store: Workspace, job: Record) {
             Text(job.model.ifEmpty { if (job.photoCount) "本机相册" else "历史记录" } + "  ·  " + if (job.status == "planning" && !live) "已中断" else if (live && store.tool != null) "等你选择" else job.label,
                 Modifier.padding(start = if (live) 8.dp else 0.dp), color = quiet, fontSize = 13.sp)
         }
+        val liveTimeline = if (live || (playing && job.status == "planning")) store.liveTimeline else store.timelineFor(job.id).orEmpty()
         val steps = if (live || (playing && job.status == "planning")) store.activity else job.activity
         val planSteps = if (live || (playing && job.status == "planning")) store.livePlan else job.plan
         if (planSteps.isNotEmpty()) {
@@ -219,12 +218,10 @@ private fun Turn(store: Workspace, job: Record) {
                 }
             }
         }
-        steps.forEach { step ->
-            if (step.text.isNotEmpty()) SelectionContainer { MarkdownText(step.text) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("›_", color = quiet, fontSize = 12.sp, modifier = Modifier.border(1.dp, mist, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp))
-                Text(step.label, Modifier.padding(start = 9.dp), color = quiet, fontSize = 14.sp)
-            }
+        if (liveTimeline.isNotEmpty()) {
+            LiveTimelineView(liveTimeline, live = live)
+        } else if (steps.isNotEmpty()) {
+            ActivityTimelineView(steps)
         }
         if (body.isNotEmpty()) SelectionContainer {
             if (job.status != "saved" && job.kind == "work" && body.startsWith("# ") && body.contains("\n- [ ] ")) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -404,7 +401,25 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
         store.photosGranted()
     }
     val live = store.waiting
+    val scope = rememberCoroutineScope()
     var adding by remember { mutableStateOf(false) }
+    var compactNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(compactNotice) {
+        if (compactNotice != null) {
+            delay(3500)
+            compactNotice = null
+        }
+    }
+    compactNotice?.let { msg ->
+        Surface(
+            Modifier.fillMaxWidth().padding(bottom = 6.dp).clickable { compactNotice = null },
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xFFF2F6FF),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.25f))
+        ) {
+            Text(msg, color = accent, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         if (it.isNotEmpty()) store.attach(it)
     }
@@ -440,6 +455,13 @@ private fun Composer(store: Workspace, show: (Panel) -> Unit) {
                             catch (_: android.content.ActivityNotFoundException) { store.error = "系统文件选择器不可用" }
                         })
                         DropdownMenuItem(text = { Text("工作区") }, onClick = { adding = false; show(Panel.FILES) })
+                        if (store.current != null) {
+                            DropdownMenuItem(text = { Text("压缩上下文") }, onClick = {
+                                adding = false
+                                scope.launch { compactNotice = store.compactCurrentThread() }
+                            })
+                        }
+                        DropdownMenuItem(text = { Text("记忆管理") }, onClick = { adding = false; show(Panel.MEMORY) })
                     }
                 }
                 Text(store.mode.label, Modifier.clickable { show(Panel.ACCESS) }.padding(vertical = 6.dp).background(mist, CircleShape)

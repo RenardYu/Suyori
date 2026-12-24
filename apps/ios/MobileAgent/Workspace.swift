@@ -9,6 +9,22 @@ struct PlanStep: Codable, Hashable {
     let title, status: String
 }
 
+enum TimelineKind { case message, thought, tool }
+enum TimelineStatus { case running, waitingConfirm, done, skipped, error }
+
+struct TimelineNode: Identifiable {
+    let id: String
+    let kind: TimelineKind
+    var title: String
+    var toolTag: String = ""
+    var inputPreview: String = ""
+    var outputPreview: String = ""
+    var badge: String = ""
+    var status: TimelineStatus = .running
+    var startedAt: Date = Date()
+    var elapsedMs: Int?
+}
+
 struct Job: Decodable, Identifiable {
     let id, thread: Int
     let title: String
@@ -58,6 +74,15 @@ struct Job: Decodable, Identifiable {
 @MainActor
 final class Workspace: ObservableObject {
     @Published var tasks = [Job]()
+    @Published var liveTimeline = [TimelineNode]()
+    private var completedTimelines = [Int: [TimelineNode]]()
+    func timeline(for taskId: Int) -> [TimelineNode] { completedTimelines[taskId] ?? [] }
+
+    private func updateTimelineNode(_ id: String, _ transform: (inout TimelineNode) -> Void) {
+        if let idx = liveTimeline.firstIndex(where: { $0.id == id }) {
+            transform(&liveTimeline[idx])
+        }
+    }
     private enum Draft: Hashable {
         case work(Int?), chat(Int?)
     }
@@ -409,6 +434,7 @@ final class Workspace: ObservableObject {
                 waiting = true
                 activity = []
                 livePlan = []
+                liveTimeline = []
                 let activePlanMode = planMode
                 begin(job.id)
                 network = Task {
@@ -430,6 +456,17 @@ final class Workspace: ObservableObject {
                         failure = ["kind": "network"]
                     }
                     guard !Task.isCancelled, active?.id == job.id else { return }
+                    if !liveTimeline.isEmpty {
+                        let finalized = liveTimeline.map { node -> TimelineNode in
+                            var n = node
+                            if n.status == .running || n.status == .waitingConfirm {
+                                n.status = .skipped
+                                n.elapsedMs = n.elapsedMs ?? max(1, Int(Date().timeIntervalSince(n.startedAt) * 1000))
+                            }
+                            return n
+                        }
+                        completedTimelines[job.id] = finalized
+                    }
                     writing = false
                     waiting = false
                     // 终帧已由 Rust 原子提交，无需再次完成同一任务。
@@ -558,12 +595,64 @@ extension Workspace {
     // 与 Rust AGENT_STEPS 一致。
     static let steps = 20
 
+    private static func formatArgsPreview(_ args: [String: Any]) -> String {
+        args.keys.sorted().compactMap { key -> String? in
+            if key == "content" || key == "rows_json" {
+                let len = (args[key] as? String)?.count ?? 0
+                return "\(key)=(\(len) chars)"
+            }
+            if let s = args[key] as? String {
+                guard !s.isEmpty else { return nil }
+                return "\(key)=\(s.count > 64 ? String(s.prefix(64)) + "…" : s)"
+            }
+            if let a = args[key] as? [Any] { return "\(key)=[\(a.count) 项]" }
+            if let b = args[key] as? Bool { return b ? "\(key)=true" : nil }
+            if let n = args[key] as? Int { return n > 0 ? "\(key)=\(n)" : nil }
+            return nil
+        }.joined(separator: "  ·  ")
+    }
+
+    private static func formatReceiptPreview(_ raw: [String: Any]) -> String {
+        if let err = raw["error"] as? String {
+            let hint = raw["hint"] as? String ?? ""
+            return hint.isEmpty ? "error: \(err)" : "error: \(err)\n\(hint)"
+        }
+        var lines = [String]()
+        if let status = raw["status"] as? String {
+            let path = raw["path"] as? String ?? ""
+            lines.append(path.isEmpty ? status : "\(status) · \(path)")
+        }
+        if let total = raw["total"] as? Int {
+            lines.append("共 \(total) 项")
+        } else if let total = raw["total_matches"] as? Int {
+            let plus = (raw["truncated"] as? Bool == true) ? "+" : ""
+            lines.append("命中 \(total)\(plus) 项")
+        }
+        for key in ["entries", "matches", "items", "results"] {
+            if let arr = raw[key] as? [[String: Any]], !arr.isEmpty {
+                for item in arr.prefix(4) {
+                    if let name = (item["path"] as? String) ?? (item["name"] as? String) ?? (item["title"] as? String) {
+                        lines.append("• \(name)")
+                    }
+                }
+                if arr.count > 4 { lines.append("… 其余 \(arr.count - 4) 项") }
+                break
+            }
+        }
+        return lines.isEmpty ? "已完成" : lines.joined(separator: "\n")
+    }
+
     private func agent(_ job: Job, _ provider: Provider, _ endpoint: URL, _ token: String, _ body: Data, api: String, planMode: Bool = false) async throws -> Data {
         let invalid = URLError(.cannotParseResponse)
         guard var request = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw invalid }
         var state: [String: Any]?
+        var round = 0
         while true {
+            round += 1
             try Task.checkCancellation()
+            let inferStart = Date()
+            let thoughtId = "thought-\(round)"
+            liveTimeline.append(TimelineNode(id: thoughtId, kind: .thought, title: "思考中", status: .running, startedAt: inferStart))
             let stream = WorkStream(api: api)
             let raw = try await transport(endpoint, token, JSONSerialization.data(withJSONObject: request)) { [self] seq, frame in
                 try Task.checkCancellation()
@@ -575,8 +664,19 @@ extension Workspace {
             let step = try await engine.harnessStep(data, api: api, state: state, planMode: planMode)
             try Task.checkCancellation()
             state = step["state"] as? [String: Any]
-            if step["done"] as? Bool == true {
+            let done = step["done"] as? Bool == true
+            let inferMs = max(1, Int(Date().timeIntervalSince(inferStart) * 1000))
+            updateTimelineNode(thoughtId) {
+                $0.status = .done
+                $0.elapsedMs = inferMs
+            }
+            if done {
                 return data
+            }
+            // 伴随工具调用的进度文字立刻冻结到时间线，再重置流式区，实现边调工具边说话。
+            let spoken = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spoken.isEmpty {
+                liveTimeline.append(TimelineNode(id: "msg-\(round)", kind: .message, title: spoken, status: .done))
             }
             guard active?.id == job.id, !busy, waiting,
                   let calls = step["calls"] as? [[String: Any]], !calls.isEmpty,
@@ -604,6 +704,18 @@ extension Workspace {
                 if !duplicate && !planBlocked, let action = LocalSearch(tool: tool, args: args) {
                     return try await search(action, job: job)
                 }
+                let nodeId = "tool-\(callId)"
+                let toolStart = Date()
+                let proposalOpt = (!duplicate && !planBlocked) ? FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) : nil
+                liveTimeline.append(TimelineNode(
+                    id: nodeId,
+                    kind: .tool,
+                    title: proposalOpt?.label ?? tool,
+                    toolTag: tool,
+                    inputPreview: Self.formatArgsPreview(args),
+                    status: .running,
+                    startedAt: toolStart
+                ))
                 let receipt: FileReceipt
                 if duplicate {
                     receipt = FileReceipt(error: .duplicateCall)
@@ -616,7 +728,7 @@ extension Workspace {
                     if let handled = try await handleExtendedTool(tool: tool, args: args, job: job) {
                         receipt = FileReceipt(handled)
                     } else {
-                        guard let proposal = FilePrompt(tool: tool, args: args, folder: root(of: job), provider: provider) else {
+                        guard let proposal = proposalOpt else {
                             throw invalid
                         }
                         receipt = try await operate(proposal, job: job)
@@ -630,6 +742,15 @@ extension Workspace {
                         task: job.id,
                         detail: ["count": receipt.count ?? -1]
                     )
+                }
+                let elapsedMs = max(1, Int(Date().timeIntervalSince(toolStart) * 1000))
+                let nodeStatus: TimelineStatus = receipt.error == nil ? .done : (["duplicate_call", "plan_mode_blocked"].contains(receipt.error ?? "") ? .skipped : .error)
+                let badge = (receipt.error == nil && receipt.count != nil) ? "共 \(receipt.count!) 项" : ""
+                updateTimelineNode(nodeId) {
+                    $0.status = nodeStatus
+                    $0.elapsedMs = elapsedMs
+                    $0.badge = badge
+                    $0.outputPreview = Self.formatReceiptPreview(receipt.rawObject)
                 }
                 batchResults.append(["callId": callId, "name": tool, "receipt": receipt.rawObject])
             }

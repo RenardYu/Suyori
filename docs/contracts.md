@@ -65,7 +65,7 @@
 - 工具参数都带 scope 和 path。workspace 为当前对话工作区，device 为 Android 手机存储。iOS 的工具定义只含 workspace，收到 device 时返回 unsupported。path 是相对于范围根目录、用 / 分隔的路径，空串表示根目录，最多 32 段、1024 字节。每段须是可见名称，不允许绝对路径、..、隐藏项、控制字符和双向覆盖字符。Rust 和宿主各校验一次，宿主逐段拒绝符号链接。根目录在每次调用开始时于主线程固定。
 - 工具定义以 Rust 工具注册表（`harness/tools/registry.rs` + `catalog/`）为唯一事实来源：每个工具声明平台、副作用（read/state/interact/external/mutating）与审批级别（按访问模式/每次确认），schema、并发、Plan Mode 拦截和 `alwaysConfirm` 均由此派生。Kotlin `DeviceAction.alwaysConfirm` 与 Swift `FileAction.alwaysConfirm` 须与注册表的 EveryTime 集合一致。
 - 回执被 24 KiB 预算裁剪列表时，Rust 同步改写 `returned`、`next_offset`、`has_more` 并附 hint，模型按游标续页，不会跳过被裁掉的条目。
-- 列出、查找、读取和变更的回执都交回模型，进入下一次推理。一次发送最多 20 次工具调用（Rust `harness::AGENT_STEPS`），由 `harness_step` 与 `harness_append` 统一执行步数、重复检测、24 KiB 回执裁剪、步内旧回执压缩和同工具连续 3 次报错熔断；第 20 次后或收到 permission_denied、no_access 时要求模型用文字结束。完全相同的调用不重复执行，返回 duplicate_call。每次调用记一行 activity，列表和查找行显示精确总数。
+- 列出、查找、读取和变更的回执都交回模型，进入下一次推理。一次发送最多 20 次工具调用（Rust `harness::AGENT_STEPS`），由 `harness_step` 与 `harness_append_batch` 统一执行步数、重复检测（连续 2 次 `duplicate_call` 立即熔断收尾）、同一检索工具连调防空转（连续 6 次注入 `loop_hint`，10 次强制收尾）、24 KiB 回执裁剪、步内旧回执压缩和同工具连续 3 次报错熔断；第 20 次后或收到 permission_denied、no_access 时要求模型用文字结束。并行只读批次在宿主层用互斥锁串行化设备确认框（防止覆盖死锁）并二次检查会话放行状态。每次调用记一行 activity 并在界面以实时时间线展示思考耗时与脱敏 IN/OUT 摘要。
 - 查找支持空格分隔的多关键词在文件名和相对路径上同时匹配（并内置音乐/微信/下载/截图/相册/文档等中英文目录别名召回），支持按类型、`modified_within_days`（最近 N 天）、排序（`relevance`/`modified`/`size`/`name`）与分页（`offset`/`limit`）。手机存储最多检查 50000 项、进入 4000 个文件夹，工作区和所选目录为 10000 项、512 个文件夹，在扫描预算内返回精确 `total_matches` 并按相关性/时间排序后分页。`type=audio` 含 mflac/mflac0/mgg/mgg0..2/qmc*/kgm/kgma/kwm/ncm/uc 等音乐应用格式。媒体库退回时 `source` 为 `media_index`。
 - 局部编辑（`edit_text_file`）、覆盖和删除先在本机取快照（身份、大小、修改时间，编辑/覆盖含原文），确认后执行前再次比对，不一致返回 `changed`。`edit_text_file` 要求 `old_text` 在原文中唯一匹配，找不到返回 `not_found_in_file`，多处命中返回 `ambiguous_match`。删除只接受一个文件或空文件夹，含隐藏项的文件夹视为非空。移动不替换已有项目。`open_file` 经用户确认后调用系统应用打开/播放或 QuickLook 预览，不把文件内容发给模型。手机存储中的变更完成后通知媒体库重新扫描。
 - 路径、大小、修改时间和正文只在本次内存中的工具回合使用，不写入 SQLite 或诊断日志。最终回答可能引用路径并进入后续上下文，客户端以原生 Markdown（含横向可滚表格、代码块和行内代码）渲染展示。
@@ -106,7 +106,7 @@ start 使用 agent=true、grant=once、非空 model。platform 省略时为 andr
 | open_app | app（应用显示名或包名，1–60 字）。Rust 用内置别名表解析常见应用包名（QQ音乐、微信、抖音等），输出 `{"app","package_name"}`（未知名称包名为空）。Android 先按包名启动，再按已安装应用标签精确/包含匹配；回执 `launched`，或 `not_installed`、`ambiguous`（附 candidates）。兼容旧参数 package_name。仅 Android |
 | trash_media | ids（1–100 个互异正整数，来自 query_media kind=image 回执的 id）、reason（可选，≤200 字）。Android 按 ID 取回照片，在同一张卡片提供「AI 帮我删」（预选全部，一键确认）与「我自己挑」两种模式，确认后调用系统回收站（授予「管理媒体」后不再弹系统二次确认）并回读核验，以 search_result 结束本轮。始终确认。仅 Android |
 | search_photos | days 为 1 至 31 的整数，offset 为结束日期距今天的天数（0 至 3650）。今天传 1 和 0，昨天传 1 和 1。手动挑选模式：结果只在本机供勾选，以 search_result 结束本轮 |
-| query_media | kind、days、album、min_size_bytes、sort、limit。Android 的 image/video 条目附媒体库 `id`，供 trash_media 精确指定 |
+| query_media | kind、days、album、min_size_bytes、sort、limit。Android 返回精确总数 `total`、`total_size`、按目录聚合的 Top 15 `folders` 列表以及前 `limit` 条明细（image/video 条目附媒体库 `id`，供 trash_media 精确指定） |
 | count_images | days 为 1 至 31 的整数。按本地自然日含今天，返回每日数量、入库时间口径和是否部分授权 |
 | device_status | metric 只接受 battery 或 storage，返回电量百分比或内部可用字节 |
 | open_settings | page 只接受 wifi、bluetooth、storage、app。只回报已请求打开或不可用，不确认修改 |

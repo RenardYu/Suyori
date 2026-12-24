@@ -6,6 +6,7 @@ struct Composer: View {
     var editing: FocusState<Bool>.Binding
     let show: (Panel) -> Void
     @State private var pickingFiles = false
+    @State private var compactNotice: String?
     private var canSend: Bool { store.canSend }
     @State private var asking = false
     @State private var custom = false
@@ -46,6 +47,14 @@ struct Composer: View {
                 .padding(.horizontal, 16)
                 .onAppear { editing.wrappedValue = false }
         }
+        if let notice = compactNotice {
+            Button { compactNotice = nil } label: {
+                Text(notice).font(.footnote).foregroundStyle(accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(accent.opacity(0.08), in: .rect(cornerRadius: 14))
+            }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 4)
+        }
         VStack(spacing: 3) {
             if !store.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -68,6 +77,17 @@ struct Composer: View {
                 Menu {
                     Button("添加文件", systemImage: "paperclip") { pickingFiles = true }
                     Button("工作区", systemImage: "folder") { show(.files) }
+                    if store.current != nil {
+                        Button("压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left") {
+                            Task {
+                                let msg = await store.compactCurrentThread()
+                                compactNotice = msg
+                                try? await Task.sleep(for: .seconds(3.5))
+                                if compactNotice == msg { compactNotice = nil }
+                            }
+                        }
+                    }
+                    Button("记忆管理", systemImage: "brain") { show(.memory) }
                 } label: {
                     Image(systemName: "plus").font(.system(size: 21, weight: .medium)).frame(width: 40, height: 44)
                 }.accessibilityLabel("添加").accessibilityIdentifier("files").disabled(store.busy || store.waiting)

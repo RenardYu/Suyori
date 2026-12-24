@@ -520,51 +520,83 @@ private fun harnessAppendBatch(
     return result
 }
 
+// Agent 循环生命周期回调，用于驱动实时时间线（思考计时、工具先上屏后更新、IN/OUT 摘要）。
+internal interface AgentObserver {
+    suspend fun onModelStart(round: Int) {}
+    suspend fun onModelDone(round: Int, elapsedMs: Long, hasToolCalls: Boolean) {}
+    suspend fun onToolStart(callId: String, action: DeviceAction, args: JSONObject) {}
+    suspend fun onToolDone(callId: String, action: DeviceAction, receipt: JSONObject, elapsedMs: Long) {}
+    companion object {
+        val Noop = object : AgentObserver {}
+    }
+}
+
 // 由 Rust Harness 统一驱动 Agent 工具循环：支持同轮只读并行批次、Plan Mode 拦截、步数去重、24 KiB 回执裁剪与连续失败熔断。
 internal suspend fun runAgent(
     api: String, request: JSONObject, infer: suspend (JSONObject) -> JSONObject,
     perform: suspend (DeviceAction) -> JSONObject
-): JSONObject = runAgent(api, request, infer, false, perform)
+): JSONObject = runAgent(api, request, infer, false, AgentObserver.Noop) { _, action -> perform(action) }
 
 internal suspend fun runAgent(
     api: String, request: JSONObject, infer: suspend (JSONObject) -> JSONObject,
     planMode: Boolean,
     perform: suspend (DeviceAction) -> JSONObject
+): JSONObject = runAgent(api, request, infer, planMode, AgentObserver.Noop) { _, action -> perform(action) }
+
+internal suspend fun runAgent(
+    api: String, request: JSONObject, infer: suspend (JSONObject) -> JSONObject,
+    planMode: Boolean,
+    observer: AgentObserver,
+    perform: suspend (callId: String, action: DeviceAction) -> JSONObject
 ): JSONObject {
     var currentRequest = request
     var state: JSONObject? = null
+    var round = 0
     while (true) {
+        round++
         currentCoroutineContext().ensureActive()
+        val inferStart = System.currentTimeMillis()
+        observer.onModelStart(round)
         val result = infer(currentRequest)
         currentCoroutineContext().ensureActive()
         val step = harnessStep(api, result, state, planMode)
         state = step.getJSONObject("state")
-        if (step.getBoolean("done")) {
+        val done = step.getBoolean("done")
+        observer.onModelDone(round, System.currentTimeMillis() - inferStart, !done)
+        if (done) {
             return result
         }
         val items = step.getJSONArray("items")
         val callsArr = step.getJSONArray("calls")
         val parallel = step.optBoolean("parallel", false)
 
-        data class CallSpec(val callId: String, val name: String, val action: DeviceAction, val duplicate: Boolean, val planBlocked: Boolean)
+        data class CallSpec(val callId: String, val name: String, val args: JSONObject, val action: DeviceAction, val duplicate: Boolean, val planBlocked: Boolean)
         val specs = List(callsArr.length()) { i ->
             val c = callsArr.getJSONObject(i)
             val name = c.getString("name")
+            val args = c.getJSONObject("args")
             CallSpec(
                 c.getString("callId"),
                 name,
-                DeviceAction.parse(name, c.getJSONObject("args")),
+                args,
+                DeviceAction.parse(name, args),
                 c.optBoolean("duplicate", false),
                 c.optBoolean("planBlocked", false)
             )
         }
 
-        suspend fun runOne(spec: CallSpec): JSONObject = when {
-            spec.duplicate -> JSONObject().put("error", "duplicate_call")
-            spec.planBlocked -> JSONObject()
-                .put("error", "plan_mode_blocked")
-                .put("hint", "当前处于只读规划模式（Plan Mode），已阻止写/外部操作。请先输出完整方案，待用户关闭规划模式后再执行。")
-            else -> perform(spec.action)
+        suspend fun runOne(spec: CallSpec): JSONObject {
+            val startedAt = System.currentTimeMillis()
+            observer.onToolStart(spec.callId, spec.action, spec.args)
+            val receipt = when {
+                spec.duplicate -> JSONObject().put("error", "duplicate_call")
+                spec.planBlocked -> JSONObject()
+                    .put("error", "plan_mode_blocked")
+                    .put("hint", "当前处于只读规划模式（Plan Mode），已阻止写/外部操作。请先输出完整方案，待用户关闭规划模式后再执行。")
+                else -> perform(spec.callId, spec.action)
+            }
+            observer.onToolDone(spec.callId, spec.action, receipt, System.currentTimeMillis() - startedAt)
+            return receipt
         }
 
         // 只读无弹窗场景并行执行，其他场景严格串行并支持 Search 提前结束本轮。

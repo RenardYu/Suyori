@@ -354,12 +354,21 @@ pub fn append_batch(mut input: AppendBatchInput) -> Option<Value> {
             arr.push(item);
         }
         for res in input.results {
-            let (bounded_output, truncated) = bound_receipt(res.receipt.clone(), per_budget);
-            if truncated {
-                any_truncated = true;
-            }
             if input.state.observe_receipt(&res.name, &res.receipt) {
                 force_text = true;
+            }
+            let mut receipt = res.receipt;
+            if input.state.should_warn_pagination(&res.name) {
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.insert(
+                        "loop_hint".into(),
+                        json!("You have called this search/list tool many times in a row. Stop paging and summarize what you already know, or use query_media / storage_breakdown for fast aggregate counts."),
+                    );
+                }
+            }
+            let (bounded_output, truncated) = bound_receipt(receipt, per_budget);
+            if truncated {
+                any_truncated = true;
             }
             let tool_msg = if responses {
                 json!({
