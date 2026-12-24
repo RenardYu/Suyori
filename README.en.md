@@ -9,10 +9,10 @@
 
 Suyori connects directly to the model you choose. Conversations, attachment copies and file operations stay on your device. No desktop companion or self-hosted server is required.
 
-## Latest download · 0.1.0 preview · Build 17
+## Latest download · 0.1.0 preview · Build 18
 
-- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.17/suyori-0.1.0-17-android-debug.apk)** · Android 8.0+, debug-signed
-- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.17/suyori-0.1.0-17-ios-unsigned.ipa)** · iOS 17+, sign before installing
+- **[Download Android APK](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.18/suyori-0.1.0-18-android-debug.apk)** · Android 8.0+, pinned debug signature
+- **[Download iPhone IPA](https://github.com/RenardYu/Suyori/releases/download/v0.1.0-preview.18/suyori-0.1.0-18-ios-unsigned.ipa)** · iOS 17+, sign before installing
 
 **[All versions, including the latest](docs/downloads.md)**
 
